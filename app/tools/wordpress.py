@@ -162,6 +162,21 @@ class MockWordPressExecutor(WordPressExecutor):
             page = next((x for x in self.pages if x["id"] == int(p["page_id"])), None)
             if not page: raise RuntimeError("Mock page not found")
             return page
+        if ability == "thesis-ai-bridge/elementor-ensure-shop-part":
+            if not self.plugins.get("elementor", {}).get("active"):
+                raise RuntimeError("Elementor is not active")
+            parts = getattr(self, "shop_parts", None)
+            if parts is None:
+                parts = self.shop_parts = {}
+            parts[str(p["slug"])] = {"slug": p["slug"], "title": p["title"], "elements": p["elements"], "status": "draft"}
+            return {"id": 9000 + len(parts), "slug": p["slug"], "status": "draft", "built_with_elementor": True}
+        if ability == "thesis-ai-bridge/elementor-apply-page-edit":
+            page = next((x for x in self.pages if x.get("slug") == str(p.get("slug", ""))), None)
+            if page is None or "elementor_elements" not in page:
+                raise RuntimeError("Mock AI Elementor page not found")
+            page["title"] = p.get("title", page["title"])
+            page["elementor_elements"] = p["elements"]
+            return {**page, "changed": True, "edit_id": p.get("edit_id"), "built_with_elementor": True}
         if ability in {"thesis-ai-bridge/create-draft-page", "thesis-ai-bridge/ensure-draft-page", "thesis-ai-bridge/elementor-ensure-draft-page"}:
             if ability.startswith("thesis-ai-bridge/elementor") and not self.plugins.get("elementor", {}).get("active"):
                 raise RuntimeError("Elementor is not active")

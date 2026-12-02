@@ -23,11 +23,11 @@ services:
       - key: OPENAI_REPAIR_MODEL
         value: gpt-5.6-sol
       - key: MAX_BUILD_COST_USD
-        value: "0.50"
+        value: "1.00"
       - key: MAX_TOTAL_LLM_TOKENS
-        value: "30000"
+        value: "80000"
       - key: MAX_LLM_CALLS
-        value: "10"
+        value: "16"
       - key: MAX_REPAIR_LOOPS
         value: "1"
       - key: ENABLE_LLM_REPAIR_ESCALATION

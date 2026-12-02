@@ -22,6 +22,9 @@ final class Thesis_AI_Cloud {
     private const OPTION_UI_STATE = 'thesis_ai_bridge_ui_state';
     private const OPTION_LAST_PREFLIGHT = 'thesis_ai_bridge_last_preflight';
     private const OPTION_WORKER_LOCK = 'thesis_ai_bridge_worker_lock';
+    private const OPTION_LAST_EDIT = 'thesis_ai_bridge_last_edit';
+    private const OPTION_DESIGN_UNDO = 'thesis_ai_bridge_design_undo';
+    private const ACTIVE_STATUSES = ['planning', 'media', 'executing', 'verifying', 'repairing'];
     private const ACTION_LOG_PREFIX = 'thesis_ai_action_done_';
     private const ACTION_LOCK_PREFIX = 'thesis_ai_action_lock_';
     private const WORKER_HOOK = 'thesis_ai_cloud_worker';
@@ -71,6 +74,180 @@ final class Thesis_AI_Cloud {
     public static function last_build(): array {
         $value = get_option(self::OPTION_LAST_BUILD, []);
         return is_array($value) ? $value : [];
+    }
+
+    public static function last_edit(): array {
+        $value = get_option(self::OPTION_LAST_EDIT, []);
+        return is_array($value) ? $value : [];
+    }
+
+    /** v0.16: an edit needs the backend plan of the last successful build. */
+    public static function edit_base_job_id(): string {
+        $last = self::last_build();
+        $id = (string)($last['plan_job_id'] ?? '');
+        return preg_match('/^[0-9a-f-]{30,48}$/D', $id) && ($last['renderer'] ?? 'elementor') !== 'gutenberg' ? $id : '';
+    }
+
+    /**
+     * v0.16 edit by words ("зроби Hero темнішим"). The backend interprets the
+     * request into bounded operations and returns a normal plan containing
+     * only in-place page updates and, if needed, the site design. The existing
+     * worker executes and verifies it exactly like a build.
+     */
+    public static function start_edit(string $instruction, bool $allow_overwrite = false): array|WP_Error {
+        $instruction = trim(wp_strip_all_tags($instruction));
+        if (self::string_length($instruction) < 3) {
+            return new WP_Error('thesis_ai_edit_short', __('Напишіть, що саме змінити, наприклад: «зроби Hero темнішим».', 'thesis-ai-bridge'));
+        }
+        if (self::string_length($instruction) > 600) {
+            return new WP_Error('thesis_ai_edit_long', __('Правка задовга: до 600 символів. Розбийте її на кілька.', 'thesis-ai-bridge'));
+        }
+        if (!self::is_connected()) {
+            return new WP_Error('thesis_ai_not_connected', __('Connect AI Builder first.', 'thesis-ai-bridge'));
+        }
+        $active = self::active_build();
+        if (!empty($active['status']) && in_array((string)$active['status'], self::ACTIVE_STATUSES, true)) {
+            return new WP_Error('thesis_ai_busy', __('Зачекайте завершення поточної збірки або правки.', 'thesis-ai-bridge'));
+        }
+        $base = self::edit_base_job_id();
+        if ($base === '') {
+            return new WP_Error('thesis_ai_edit_no_base', __('Правки словами доступні після збірки сайту на Elementor у версії 0.16+. Запустіть збірку один раз.', 'thesis-ai-bridge'));
+        }
+        $snapshot = Thesis_AI_Bridge::execute_named_ability('get-site-snapshot', []);
+        if (is_wp_error($snapshot)) {
+            return $snapshot;
+        }
+        $c = self::full_connection();
+        $body = self::backend_request('POST', '/v2/sites/' . rawurlencode((string)$c['site_id']) . '/edits', [
+            'base_plan_job_id' => $base,
+            'instruction' => $instruction,
+            'site_snapshot' => $snapshot,
+        ], 25, $c);
+        if (is_wp_error($body)) {
+            if ($body->get_error_code() === 'thesis_ai_backend_404') {
+                return new WP_Error('thesis_ai_backend_old', __('Backend не підтримує правки словами. Оновіть backend на Render до v0.16.0.', 'thesis-ai-bridge'));
+            }
+            return $body;
+        }
+        if (empty($body['job_id'])) {
+            return new WP_Error('thesis_ai_plan_missing_job', __('Backend did not return an edit job.', 'thesis-ai-bridge'));
+        }
+        $last = self::last_build();
+        $active = [
+            'kind' => 'edit',
+            'job_id' => sanitize_text_field((string)$body['job_id']),
+            'edit_base_job_id' => $base,
+            'instruction' => $instruction,
+            'allow_overwrite' => $allow_overwrite,
+            'status' => 'planning', 'phase' => 'planning', 'stage' => 'edit_interpret', 'progress' => 2,
+            'detail' => __('Розбираємо правку', 'thesis-ai-bridge'),
+            'prompt' => (string)($last['prompt'] ?? ''),
+            'renderer' => 'elementor',
+            'media_mode' => 'reuse_only',
+            'media_completed' => true,
+            'executions' => [],
+            'repair_attempts' => 0,
+            'started_at' => gmdate('c'),
+            'updated_at' => gmdate('c'),
+            'initiated_by' => get_current_user_id(),
+            'worker_mode' => 'wp_cron',
+        ];
+        update_option(self::OPTION_ACTIVE_BUILD, $active, false);
+        self::log_event('info', sprintf(__('Правка словами: «%s»', 'thesis-ai-bridge'), self::short_text($instruction, 120)), ['stage' => 'edit', 'run_id' => (string)$active['job_id']]);
+        self::kick_worker();
+        return $active;
+    }
+
+    /** v0.17: human wording for the live progress line. */
+    private static function ability_label(string $short, array $parameters): string {
+        $page = sanitize_text_field((string)($parameters['title'] ?? $parameters['slug'] ?? ''));
+        $map = [
+            'ensure-approved-theme' => __('встановлюємо тему Hello Elementor', 'thesis-ai-bridge'),
+            'ensure-approved-plugin' => sprintf(__('встановлюємо плагін %s', 'thesis-ai-bridge'), sanitize_text_field((string)($parameters['plugin_slug'] ?? ''))),
+            'configure-woocommerce' => __('налаштовуємо магазин', 'thesis-ai-bridge'),
+            'ensure-woocommerce-product-draft' => sprintf(__('створюємо чернетку товару «%s»', 'thesis-ai-bridge'), sanitize_text_field((string)($parameters['name'] ?? ''))),
+            'ensure-contact-form' => __('створюємо форму звернення', 'thesis-ai-bridge'),
+            'apply-acf-model' => __('налаштовуємо поля даних', 'thesis-ai-bridge'),
+            'elementor-ensure-draft-page' => sprintf(__('збираємо сторінку «%s» в Elementor', 'thesis-ai-bridge'), $page),
+            'elementor-apply-page-edit' => sprintf(__('оновлюємо сторінку «%s»', 'thesis-ai-bridge'), $page),
+            'ensure-draft-page' => sprintf(__('збираємо сторінку «%s»', 'thesis-ai-bridge'), $page),
+            'set-page-seo' => __('додаємо SEO-опис сторінки', 'thesis-ai-bridge'),
+            'apply-site-design' => __('застосовуємо кольори, шрифти, шапку й підвал', 'thesis-ai-bridge'),
+            'update-site-identity' => __('оновлюємо назву й слоган сайту', 'thesis-ai-bridge'),
+            'ensure-navigation-menu' => __('створюємо меню', 'thesis-ai-bridge'),
+            'set-homepage-by-slug' => __('призначаємо головну сторінку', 'thesis-ai-bridge'),
+        ];
+        return $map[$short] ?? $short;
+    }
+
+    private static function short_text(string $text, int $length): string {
+        return function_exists('mb_substr') ? mb_substr($text, 0, $length) : substr($text, 0, $length);
+    }
+
+    /** Edit result that changed nothing: report it, keep the last build untouched. */
+    private static function finish_edit(array $active, array $report, string $status, string $message, array $extra = []): void {
+        $record = array_merge([
+            'edit_id' => (string)($active['job_id'] ?? ''),
+            'base_job_id' => (string)($active['edit_base_job_id'] ?? ''),
+            'instruction' => (string)($active['instruction'] ?? ''),
+            'status' => $status,
+            'message' => $message,
+            'report' => $report,
+            'pages' => [],
+            'design_changed' => false,
+            'undo_available' => false,
+            'failed' => [],
+            'at' => gmdate('c'),
+        ], $extra);
+        update_option(self::OPTION_LAST_EDIT, $record, false);
+        self::log_event($status === 'applied' ? 'success' : ($status === 'failed' ? 'error' : 'warning'), $message, ['stage' => 'edit', 'run_id' => (string)($active['job_id'] ?? '')]);
+    }
+
+    /** Restore the pages and design changed by the last edit (single level). */
+    public static function undo_last_edit(): array|WP_Error {
+        if (!current_user_can('manage_options')) {
+            return new WP_Error('thesis_ai_forbidden', __('Administrator permissions are required.', 'thesis-ai-bridge'));
+        }
+        $edit = self::last_edit();
+        if (($edit['status'] ?? '') !== 'applied' || empty($edit['undo_available'])) {
+            return new WP_Error('thesis_ai_undo_unavailable', __('Немає правки, яку можна скасувати.', 'thesis-ai-bridge'));
+        }
+        $active = self::active_build();
+        if (!empty($active['status']) && in_array((string)$active['status'], self::ACTIVE_STATUSES, true)) {
+            return new WP_Error('thesis_ai_busy', __('Зачекайте завершення поточної збірки або правки.', 'thesis-ai-bridge'));
+        }
+        $edit_id = (string)($edit['edit_id'] ?? '');
+        $restored = 0;
+        $skipped = [];
+        foreach ((array)($edit['pages'] ?? []) as $page_id) {
+            $done = Thesis_AI_Bridge::undo_page_edit((int)$page_id, $edit_id);
+            if (is_wp_error($done)) {
+                $skipped[] = $done->get_error_message();
+            } else {
+                $restored++;
+            }
+        }
+        $design = get_option(self::OPTION_DESIGN_UNDO, []);
+        $design_restored = false;
+        if (is_array($design) && ($design['edit_id'] ?? '') === $edit_id && isset($design['state']) && is_array($design['state'])) {
+            Thesis_AI_Bridge::restore_design_state($design['state']);
+            delete_option(self::OPTION_DESIGN_UNDO);
+            $design_restored = true;
+        }
+        // The next edit starts from the plan the site was restored to.
+        $last = self::last_build();
+        if (!empty($edit['base_job_id']) && ($last['plan_job_id'] ?? '') === $edit_id) {
+            $last['plan_job_id'] = (string)$edit['base_job_id'];
+            update_option(self::OPTION_LAST_BUILD, $last, false);
+        }
+        $edit['status'] = 'undone';
+        $edit['undo_available'] = false;
+        $edit['undo_skipped'] = $skipped;
+        $edit['undone_at'] = gmdate('c');
+        update_option(self::OPTION_LAST_EDIT, $edit, false);
+        $message = sprintf(__('Правку скасовано: сторінок відновлено %1$d%2$s.', 'thesis-ai-bridge'), $restored, $design_restored ? __(', дизайн і шапку повернено', 'thesis-ai-bridge') : '');
+        self::log_event($skipped ? 'warning' : 'success', $message . ($skipped ? ' ' . implode(' ', $skipped) : ''), ['stage' => 'edit']);
+        return ['undone' => true, 'pages' => $restored, 'design' => $design_restored, 'skipped' => $skipped, 'message' => $message];
     }
 
     public static function active_build(): array {
@@ -313,6 +490,13 @@ final class Thesis_AI_Cloud {
         if (is_wp_error($snapshot)) {
             return $snapshot;
         }
+        // A new build replaces the pages: the previous edit can no longer be undone.
+        $previous_edit = self::last_edit();
+        if (!empty($previous_edit['undo_available'])) {
+            $previous_edit['undo_available'] = false;
+            update_option(self::OPTION_LAST_EDIT, $previous_edit, false);
+            delete_option(self::OPTION_DESIGN_UNDO);
+        }
         $c = self::full_connection();
         $path = '/v2/sites/' . rawurlencode((string)$c['site_id']) . '/plans';
         $body = self::backend_request('POST', $path, [
@@ -529,6 +713,11 @@ final class Thesis_AI_Cloud {
         $body = self::backend_request('GET', $path, null, 20, $c);
         if (is_wp_error($body)) {
             if ($body->get_error_code() === 'thesis_ai_backend_404') {
+                if (($active['kind'] ?? '') === 'edit') {
+                    // Never turn a lost edit into a new paid full build.
+                    self::finalize_failed_build($active, __('backend перезапустився під час правки. Повторіть правку.', 'thesis-ai-bridge'), 'planning');
+                    return new WP_Error('thesis_ai_edit_lost', __('Edit job was lost on the backend; repeat the edit.', 'thesis-ai-bridge'));
+                }
                 return self::restart_planning_after_backend_reset($active);
             }
             return $body;
@@ -561,6 +750,15 @@ final class Thesis_AI_Cloud {
         }
 
         $bundle = $body['result'];
+        if (($active['kind'] ?? '') === 'edit' && empty($bundle['approved_actions'])) {
+            $report = (array)($bundle['edit'] ?? []);
+            $why = array_merge(
+                array_map(static fn($r): string => (string)($r['reason'] ?? ''), (array)($report['rejected'] ?? [])),
+                array_map('strval', (array)($report['unsupported'] ?? [])));
+            self::finish_edit($active, $report, 'no_change', __('Правку не застосовано: нічого не змінилось.', 'thesis-ai-bridge') . ($why ? ' ' . implode(' ', array_slice($why, 0, 2)) : ''));
+            delete_option(self::OPTION_ACTIVE_BUILD);
+            return ['status' => 'completed', 'stage' => 'completed', 'progress' => 100, 'detail' => __('Правку не застосовано.', 'thesis-ai-bridge'), 'reload' => true];
+        }
         // Image generation starts only after the planning/editorial gate has
         // succeeded. This avoids paying for images that a failing plan cannot use.
         if (empty($active['media_completed']) && ($active['media_mode'] ?? '') === 'generate_concepts'
@@ -844,6 +1042,13 @@ final class Thesis_AI_Cloud {
                 return new WP_Error('thesis_ai_action_busy', __('This action is already executing. Retry shortly.', 'thesis-ai-bridge'));
             } else {
                 try {
+                    if (($active['kind'] ?? '') === 'edit') {
+                        Thesis_AI_Bridge::$allow_owner_overwrite = !empty($active['allow_overwrite']);
+                        $undo = get_option(self::OPTION_DESIGN_UNDO, []);
+                        if ($short === 'apply-site-design' && (!is_array($undo) || ($undo['edit_id'] ?? '') !== (string)$active['job_id'])) {
+                            update_option(self::OPTION_DESIGN_UNDO, ['edit_id' => (string)$active['job_id'], 'state' => Thesis_AI_Bridge::design_state()], false);
+                        }
+                    }
                     $raw = Thesis_AI_Bridge::execute_named_ability($short, $parameters);
                     if (is_wp_error($raw)) {
                         $error = $raw->get_error_message();
@@ -857,6 +1062,7 @@ final class Thesis_AI_Cloud {
                 } catch (Throwable $throwable) {
                     $error = get_class($throwable) . ': ' . $throwable->getMessage();
                 } finally {
+                    Thesis_AI_Bridge::$allow_owner_overwrite = false;
                     delete_option(self::ACTION_LOCK_PREFIX . $journal_key);
                 }
             }
@@ -878,10 +1084,10 @@ final class Thesis_AI_Cloud {
         $active['stage'] = $is_repair ? 'repair' : 'local_execution';
         $active['detail'] = sprintf(
             '%s %d/%d: %s%s',
-            $is_repair ? 'Repair' : 'Build',
+            $is_repair ? __('Виправлення', 'thesis-ai-bridge') : __('Крок', 'thesis-ai-bridge'),
             $index + 1,
             $total,
-            $short,
+            self::ability_label($short, $parameters),
             $error ? ' — ' . $error : ''
         );
         if (($index + 1) >= $total) {
@@ -973,6 +1179,9 @@ final class Thesis_AI_Cloud {
         $summary = self::build_summary($active, $snapshot, $body);
         update_option(self::OPTION_LAST_BUILD, $summary, false);
         self::add_history($summary);
+        if (($active['kind'] ?? '') === 'edit') {
+            self::record_applied_edit($active, $summary);
+        }
         self::log_event(!empty($quality['passed']) ? 'success' : 'error', !empty($quality['passed']) ? __('Build завершено успішно.', 'thesis-ai-bridge') : __('Build завершено з невирішеними проблемами.', 'thesis-ai-bridge'), ['stage' => 'completed', 'run_id' => (string)($summary['run_id'] ?? '')]);
         delete_option(self::OPTION_ACTIVE_BUILD);
         return [
@@ -982,6 +1191,45 @@ final class Thesis_AI_Cloud {
             'detail' => !empty($quality['passed']) ? __('Build completed and passed verification.', 'thesis-ai-bridge') : __('Build completed with unresolved issues.', 'thesis-ai-bridge'),
             'reload' => true,
         ];
+    }
+
+    private static function record_applied_edit(array $active, array $summary): void {
+        $report = (array)($active['bundle']['edit'] ?? []);
+        $pages = [];
+        $failed = [];
+        $design = false;
+        foreach ((array)($active['executions'] ?? []) as $execution) {
+            if (!is_array($execution)) { continue; }
+            $ability = (string)($execution['action']['ability'] ?? '');
+            if (empty($execution['executed'])) {
+                $failed[] = (string)($execution['error'] ?? 'Unknown error');
+                continue;
+            }
+            if ($ability === 'thesis-ai-bridge/elementor-apply-page-edit' && !empty($execution['result']['id'])) {
+                $pages[] = (int)$execution['result']['id'];
+            }
+            if ($ability === 'thesis-ai-bridge/apply-site-design') {
+                $design = true;
+            }
+        }
+        $pages = array_values(array_unique($pages));
+        $applied = $pages || $design;
+        $message = $applied
+            ? sprintf(__('Правку застосовано: змінено сторінок %1$d%2$s.', 'thesis-ai-bridge'), count($pages), $design ? __(' і дизайн сайту', 'thesis-ai-bridge') : '')
+            : __('Правку не застосовано.', 'thesis-ai-bridge');
+        if ($failed) {
+            $message .= ' ' . implode(' ', array_slice(array_unique($failed), 0, 2));
+        }
+        if (!$applied) {
+            // Nothing changed on the site: the next edit keeps the previous base.
+            $last = self::last_build();
+            $last['plan_job_id'] = (string)($active['edit_base_job_id'] ?? ($last['plan_job_id'] ?? ''));
+            update_option(self::OPTION_LAST_BUILD, $last, false);
+        }
+        self::finish_edit($active, $report, $applied ? 'applied' : 'failed', $message, [
+            'pages' => $pages, 'design_changed' => $design, 'undo_available' => $applied, 'failed' => $failed,
+            'quality_passed' => ($summary['status'] ?? '') === 'passed',
+        ]);
     }
 
     private static function build_summary(array $active, array $snapshot, array $verify): array {
@@ -1051,13 +1299,21 @@ final class Thesis_AI_Cloud {
 
         $quality = isset($verify['quality_report']) && is_array($verify['quality_report']) ? $verify['quality_report'] : [];
         $usage = self::merge_usage((array)($bundle['usage'] ?? []), (array)($verify['usage'] ?? []));
+        $previous = self::last_build();
+        $is_edit = ($active['kind'] ?? '') === 'edit';
         return [
             'run_id' => (string)($bundle['plan_id'] ?? ''),
+            // v0.16: backend job of this plan = base for the next edit by words.
+            'plan_job_id' => (string)($active['job_id'] ?? ''),
+            'kind' => $is_edit ? 'edit' : 'build',
+            'edit_instruction' => $is_edit ? (string)($active['instruction'] ?? '') : '',
+            'published_at' => $is_edit ? (string)($previous['published_at'] ?? '') : '',
             'status' => !empty($quality['passed']) ? 'passed' : 'failed',
             'agent_mode' => (string)($bundle['agent_mode'] ?? ($verify['agent_mode'] ?? 'unknown')),
             'model' => (string)($bundle['model'] ?? ($verify['model'] ?? '')),
             'model_router' => (array)($bundle['model_router'] ?? ($verify['model_router'] ?? [])),
             'project_brief' => (array)($bundle['project_brief'] ?? []),
+            'visual_review' => (array)($bundle['visual_review'] ?? []),
             'architecture' => (array)($bundle['architecture'] ?? []),
             'content_matrix' => (array)($bundle['content_matrix'] ?? []),
             'capability_resolutions' => (array)($bundle['capability_resolutions'] ?? []),
@@ -1117,6 +1373,8 @@ final class Thesis_AI_Cloud {
             $page_summary['url'] = get_permalink($page_id) ?: ($page_summary['url'] ?? '');
         }
         unset($page_summary);
+        // v0.18.1: the Shop design templates go live together with the pages.
+        $shop_parts = class_exists('Thesis_AI_Storefront') ? Thesis_AI_Storefront::publish_parts() : 0;
         if (!$published) {
             return new WP_Error('thesis_ai_publish_none', __('No AI-generated draft pages were eligible for publishing.', 'thesis-ai-bridge'));
         }
@@ -1126,7 +1384,7 @@ final class Thesis_AI_Cloud {
         update_option(self::OPTION_LAST_BUILD, $build, false);
         self::add_history($build);
         self::log_event('success', sprintf(__('Опубліковано AI-сторінок: %d.', 'thesis-ai-bridge'), count($published)), ['stage' => 'published', 'run_id' => (string)($build['run_id'] ?? '')]);
-        return ['published' => true, 'page_ids' => $published, 'count' => count($published)];
+        return ['published' => true, 'page_ids' => $published, 'count' => count($published), 'shop_parts' => $shop_parts];
     }
 
     public static function demo_build(string $prompt): array|WP_Error {
@@ -1148,6 +1406,12 @@ final class Thesis_AI_Cloud {
     }
 
     private static function finalize_failed_build(array $active, string $message, string $stage): void {
+        if (($active['kind'] ?? '') === 'edit') {
+            // A failed edit never replaces the last successful build summary.
+            self::finish_edit($active, (array)($active['bundle']['edit'] ?? []), 'failed', sprintf(__('Правку не застосовано: %s', 'thesis-ai-bridge'), $message));
+            delete_option(self::OPTION_ACTIVE_BUILD);
+            return;
+        }
         $finished = gmdate('c');
         $summary = [
             'run_id' => (string)($active['job_id'] ?? ''),

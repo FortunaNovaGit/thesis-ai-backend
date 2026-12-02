@@ -12,6 +12,10 @@ final class Thesis_AI_Bridge {
     private const OPTION_AUDIT = 'thesis_ai_bridge_audit_log';
     private const OPTION_DATA_MODELS = 'thesis_ai_bridge_data_models';
     private const OPTION_SITE_DESIGN = 'thesis_ai_bridge_site_design';
+    public const META_AI_HASH = '_thesis_ai_elementor_hash';
+    public const META_UNDO = '_thesis_ai_edit_undo';
+    /** Set by the cloud worker only when the owner ticked "overwrite my manual changes". */
+    public static bool $allow_owner_overwrite = false;
     private const ROLE = 'thesis_ai_builder';
     private const CAP_USE = 'thesis_ai_use_bridge';
 
@@ -311,6 +315,9 @@ final class Thesis_AI_Bridge {
             'bridge_version' => THESIS_AI_BRIDGE_VERSION,
             'action_journal_version' => 1,
             'action_schema_version' => 1,
+            'site_chrome' => 1,
+            'site_edits' => 1,
+            'shop_parts' => 1,
             'abilities' => array_values(array_unique(array_merge(array_keys(self::ability_definitions()), [
                 'configure-woocommerce', 'apply-acf-model', 'ensure-woocommerce-product-draft',
             ]))),
@@ -545,6 +552,26 @@ final class Thesis_AI_Bridge {
                 'permission_callback' => static fn(array $input): bool => self::can_write_pages(),
                 'meta' => self::common_meta(false, false, true),
             ],
+            'elementor-apply-page-edit' => [
+                'label' => __('Apply an edit to an AI Elementor page', 'thesis-ai-bridge'),
+                'description' => __('Updates an existing AI-generated Elementor page in place (keeps its status), refuses pages edited by hand and keeps an undo copy.', 'thesis-ai-bridge'),
+                'category' => self::CATEGORY,
+                'input_schema' => self::schema_elementor_page_input(),
+                'output_schema' => self::schema_elementor_page_result(),
+                'execute_callback' => static fn(array $input): array|WP_Error => self::execute_named_ability('elementor-apply-page-edit', $input),
+                'permission_callback' => static fn(array $input): bool => self::can_write_pages(),
+                'meta' => self::common_meta(false, false, true),
+            ],
+            'elementor-ensure-shop-part' => [
+                'label' => __('Design a WooCommerce Shop section', 'thesis-ai-bridge'),
+                'description' => __('Stores AI Shop intro/outro as an editable Elementor template shown around the WooCommerce product archive; never edits the Shop page itself.', 'thesis-ai-bridge'),
+                'category' => self::CATEGORY,
+                'input_schema' => self::schema_elementor_page_input(),
+                'output_schema' => self::schema_elementor_page_result(),
+                'execute_callback' => static fn(array $input): array|WP_Error => self::execute_named_ability('elementor-ensure-shop-part', $input),
+                'permission_callback' => static fn(array $input): bool => self::can_write_pages(),
+                'meta' => self::common_meta(false, false, true),
+            ],
             'list-themes' => [
                 'label' => __('List themes', 'thesis-ai-bridge'),
                 'description' => __('Lists installed themes and active/approved state.', 'thesis-ai-bridge'),
@@ -682,7 +709,7 @@ final class Thesis_AI_Bridge {
     private static function permission_for_ability(string $ability, array $input): bool|WP_Error {
         $allowed = match ($ability) {
             'get-build-contract', 'get-site-snapshot', 'get-site-info', 'list-pages', 'get-page', 'list-plugins', 'list-themes', 'inspect-capabilities', 'get-approved-plugin-info', 'elementor-get-status', 'elementor-get-page', 'get-site-structure' => self::can_use_bridge(),
-            'create-draft-page', 'ensure-draft-page', 'elementor-ensure-draft-page' => self::can_write_pages(),
+            'create-draft-page', 'ensure-draft-page', 'elementor-ensure-draft-page', 'elementor-apply-page-edit', 'elementor-ensure-shop-part' => self::can_write_pages(),
             'update-page' => self::can_update_page((int)($input['page_id'] ?? 0)),
             'set-homepage', 'set-homepage-by-slug', 'update-site-identity', 'apply-site-design', 'ensure-navigation-menu', 'set-page-seo' => self::can_manage_site(),
             'install-approved-plugin', 'activate-approved-plugin', 'deactivate-approved-plugin', 'ensure-approved-plugin', 'ensure-contact-form' => self::can_manage_plugins(),
@@ -822,9 +849,11 @@ final class Thesis_AI_Bridge {
             'ensure-navigation-menu' => ['menu_name', 'page_slugs', 'assign_primary'],
             'set-homepage-by-slug' => ['slug'],
             'elementor-ensure-draft-page' => ['title', 'slug', 'elements', 'settings'],
+            'elementor-apply-page-edit' => ['title', 'slug', 'elements', 'settings', 'edit_id'],
+            'elementor-ensure-shop-part' => ['title', 'slug', 'elements', 'settings'],
             'ensure-draft-page' => ['title', 'slug', 'content'],
             'create-draft-page' => ['title', 'slug', 'content'],
-            'apply-site-design' => ['primary', 'accent', 'background', 'surface', 'text', 'muted', 'heading_font', 'body_font', 'container_width', 'radius'],
+            'apply-site-design' => ['primary', 'accent', 'background', 'surface', 'text', 'muted', 'heading_font', 'body_font', 'container_width', 'radius', 'chrome'],
             'ensure-contact-form' => ['title'],
             'configure-woocommerce' => ['currency'],
             'ensure-woocommerce-product-draft' => ['name', 'description'],
@@ -895,6 +924,8 @@ final class Thesis_AI_Bridge {
             'elementor-get-status' => self::do_elementor_get_status(),
             'elementor-get-page' => self::do_elementor_get_page($input),
             'elementor-ensure-draft-page' => self::do_elementor_ensure_draft_page($input),
+            'elementor-apply-page-edit' => self::do_elementor_apply_page_edit($input),
+            'elementor-ensure-shop-part' => self::do_elementor_ensure_shop_part($input),
             default => new WP_Error('thesis_ai_unknown_ability', __('Unknown bridge ability.', 'thesis-ai-bridge')),
         };
 
@@ -925,7 +956,16 @@ final class Thesis_AI_Bridge {
             'updated_at' => gmdate('c'),
         ]);
         update_option(self::OPTION_SITE_DESIGN, $design, false);
-        return ['applied' => true, 'design' => $design];
+        $result = ['applied' => true, 'design' => $design];
+        // v0.14: optional designed header/footer settings (plain data, no markup).
+        if (isset($input['chrome'])) {
+            if (!is_array($input['chrome'])) {
+                return new WP_Error('thesis_ai_chrome_invalid', 'Site chrome must be an object.');
+            }
+            $result['chrome'] = Thesis_AI_Site_Chrome::store($input['chrome']);
+            $result['chrome_theme_supported'] = get_template() === 'hello-elementor';
+        }
+        return $result;
     }
 
     private static function commerce_snapshot(): array {
@@ -1778,6 +1818,9 @@ final class Thesis_AI_Bridge {
         // Reassert the allowed full-width template after the save completes.
         update_post_meta($page_id, '_wp_page_template', 'elementor_full_width');
         clean_post_cache($page_id);
+        // v0.16: remember exactly what the AI saved, so a later edit by words
+        // can tell whether the owner changed the page by hand in Elementor.
+        update_post_meta($page_id, self::META_AI_HASH, self::elementor_hash($page_id));
         return [
             'id' => $page_id,
             'title' => (string)get_the_title($page_id),
@@ -1788,6 +1831,243 @@ final class Thesis_AI_Bridge {
             'built_with_elementor' => true,
             'elements' => $sanitized,
         ];
+    }
+
+    /**
+     * v0.18.1: the WooCommerce Shop archive cannot be an Elementor page in
+     * Elementor Free, and the Shop page must never be overwritten. The AI's
+     * Shop design is stored as two editable Elementor templates ("top" above
+     * the products, "bottom" below) and shown around the archive by
+     * Thesis_AI_Storefront. Templates stay drafts until the owner publishes
+     * the build; a template the owner edited by hand is never overwritten.
+     */
+    private static function do_elementor_ensure_shop_part(array $input): array|WP_Error {
+        if (!class_exists('\\Elementor\\Plugin')) {
+            return new WP_Error('thesis_ai_elementor_unavailable', __('Elementor is not active.', 'thesis-ai-bridge'));
+        }
+        $part = sanitize_key((string)($input['slug'] ?? ''));
+        if (!in_array($part, ['shop-top', 'shop-bottom'], true)) {
+            return new WP_Error('thesis_ai_invalid_shop_part', __('Shop part must be shop-top or shop-bottom.', 'thesis-ai-bridge'));
+        }
+        $title = sanitize_text_field((string)($input['title'] ?? '')) ?: ($part === 'shop-top' ? 'AI Shop — вступ' : 'AI Shop — після товарів');
+        $elements = isset($input['elements']) && is_array($input['elements']) ? $input['elements'] : [];
+        $count = 0;
+        $sanitized = self::sanitize_elementor_elements($elements, 0, $count);
+        if (is_wp_error($sanitized)) {
+            return $sanitized;
+        }
+        $existing = Thesis_AI_Storefront::part_post($part);
+        if ($existing instanceof WP_Post) {
+            $template_id = (int)$existing->ID;
+            $stored = (string)get_post_meta($template_id, self::META_AI_HASH, true);
+            if ($stored !== '' && $stored !== self::elementor_hash($template_id)) {
+                return ['id' => $template_id, 'title' => (string)get_the_title($template_id), 'slug' => $part,
+                        'status' => (string)get_post_status($template_id), 'kept_owner_version' => true,
+                        'built_with_elementor' => true, 'elements' => []];
+            }
+            wp_update_post(['ID' => $template_id, 'post_title' => $title, 'post_status' => 'draft']);
+        } else {
+            $template_id = wp_insert_post(wp_slash([
+                'post_type' => 'elementor_library', 'post_status' => 'draft', 'post_title' => $title,
+                'post_author' => get_current_user_id(), 'post_content' => '',
+            ]), true);
+            if (is_wp_error($template_id)) {
+                return $template_id;
+            }
+            $template_id = (int)$template_id;
+        }
+        update_post_meta($template_id, '_elementor_template_type', 'section');
+        update_post_meta($template_id, Thesis_AI_Storefront::META_PART, $part);
+        update_post_meta($template_id, '_thesis_ai_generated', '1');
+        if (taxonomy_exists('elementor_library_type')) {
+            wp_set_object_terms($template_id, 'section', 'elementor_library_type');
+        }
+        $document = \Elementor\Plugin::$instance->documents->get($template_id, false);
+        if (!$document) {
+            return new WP_Error('thesis_ai_elementor_document_missing', __('Elementor could not create a template document.', 'thesis-ai-bridge'));
+        }
+        $document->set_is_built_with_elementor(true);
+        if (!$document->save(['elements' => $sanitized, 'settings' => []])) {
+            return new WP_Error('thesis_ai_elementor_save_failed', __('Elementor rejected the template save.', 'thesis-ai-bridge'));
+        }
+        clean_post_cache($template_id);
+        update_post_meta($template_id, self::META_AI_HASH, self::elementor_hash($template_id));
+        return [
+            'id' => $template_id, 'title' => (string)get_the_title($template_id), 'slug' => $part,
+            'status' => (string)get_post_status($template_id),
+            'url' => function_exists('wc_get_page_permalink') ? (string)wc_get_page_permalink('shop') : '',
+            'edit_url' => (string)$document->get_edit_url(), 'built_with_elementor' => true, 'elements' => $sanitized,
+        ];
+    }
+
+    public static function elementor_hash(int $page_id): string {
+        $raw = get_post_meta($page_id, '_elementor_data', true);
+        if (is_array($raw)) {
+            $raw = wp_json_encode($raw);
+        }
+        return md5((string)$raw);
+    }
+
+    /** Current site design + header/footer, for the edit undo copy. */
+    public static function design_state(): array {
+        return [
+            'design' => get_option(self::OPTION_SITE_DESIGN, null),
+            'chrome' => get_option(Thesis_AI_Site_Chrome::OPTION, null),
+        ];
+    }
+
+    public static function restore_design_state(array $state): void {
+        foreach (['design' => self::OPTION_SITE_DESIGN, 'chrome' => Thesis_AI_Site_Chrome::OPTION] as $key => $option) {
+            if (!array_key_exists($key, $state)) {
+                continue;
+            }
+            if ($state[$key] === null) {
+                delete_option($option);
+            } else {
+                update_option($option, $state[$key], false);
+            }
+        }
+    }
+
+    /** Find an AI-owned page by slug in any live status (never trash, never Shop). */
+    private static function ai_page_by_slug(string $slug): WP_Post|WP_Error {
+        $matches = get_posts([
+            'name' => $slug, 'post_type' => 'page', 'numberposts' => 1,
+            'post_status' => ['publish', 'draft', 'pending', 'private', 'future'],
+        ]);
+        $post = $matches && $matches[0] instanceof WP_Post ? $matches[0] : null;
+        if (!$post instanceof WP_Post) {
+            return new WP_Error('thesis_ai_edit_page_missing', sprintf(__('Сторінку «%s» не знайдено. Можливо, її видалили — запустіть нову збірку.', 'thesis-ai-bridge'), $slug));
+        }
+        if ((string)get_post_meta((int)$post->ID, '_thesis_ai_generated', true) !== '1') {
+            return new WP_Error('thesis_ai_edit_not_ai_page', sprintf(__('Сторінка «%s» не створена AI Builder, її не змінюємо.', 'thesis-ai-bridge'), $slug));
+        }
+        if (function_exists('wc_get_page_id') && (int)wc_get_page_id('shop') === (int)$post->ID) {
+            return new WP_Error('thesis_ai_edit_shop', __('Сторінку магазину WooCommerce правки словами не змінюють.', 'thesis-ai-bridge'));
+        }
+        return $post;
+    }
+
+    /**
+     * v0.16 edit by words: update an existing AI page in place.
+     *  - keeps the post status (a published page stays published);
+     *  - refuses if the owner edited the page by hand since the AI saved it
+     *    (unless the owner explicitly allowed overwriting for this edit);
+     *  - stores one undo copy per edit (idempotent on retry).
+     */
+    private static function do_elementor_apply_page_edit(array $input): array|WP_Error {
+        if (!class_exists('\\Elementor\\Plugin')) {
+            return new WP_Error('thesis_ai_elementor_unavailable', __('Elementor is not active.', 'thesis-ai-bridge'));
+        }
+        $slug = sanitize_title((string)($input['slug'] ?? ''));
+        $title = sanitize_text_field((string)($input['title'] ?? ''));
+        $edit_id = (string)($input['edit_id'] ?? '');
+        if ($slug === '' || $title === '' || !preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/D', $edit_id)) {
+            return new WP_Error('thesis_ai_invalid_edit', __('Edit parameters are invalid.', 'thesis-ai-bridge'));
+        }
+        $elements = isset($input['elements']) && is_array($input['elements']) ? $input['elements'] : [];
+        if (!$elements) {
+            return new WP_Error('thesis_ai_invalid_edit', __('Edit has no page content.', 'thesis-ai-bridge'));
+        }
+        $count = 0;
+        $sanitized = self::sanitize_elementor_elements($elements, 0, $count);
+        if (is_wp_error($sanitized)) {
+            return $sanitized;
+        }
+        $settings = self::sanitize_elementor_settings(isset($input['settings']) && is_array($input['settings']) ? $input['settings'] : [], 'page');
+        $settings['hide_title'] = 'yes';
+        $settings['page_layout'] = 'elementor_full_width';
+        $post = self::ai_page_by_slug($slug);
+        if (is_wp_error($post)) {
+            return $post;
+        }
+        $page_id = (int)$post->ID;
+        // AI-owned pages only (checked above); the owner may already have published them.
+        if (!self::can_write_pages() || !current_user_can('edit_post', $page_id)) {
+            return new WP_Error('thesis_ai_forbidden', __('You cannot edit this page.', 'thesis-ai-bridge'));
+        }
+        $undo = json_decode((string)get_post_meta($page_id, self::META_UNDO, true), true);
+        $retry = is_array($undo) && ($undo['edit_id'] ?? '') === $edit_id;
+        if (!$retry) {
+            $current = self::elementor_hash($page_id);
+            $baseline = (string)get_post_meta($page_id, self::META_AI_HASH, true);
+            if ($baseline !== '' && !hash_equals($baseline, $current) && !self::$allow_owner_overwrite) {
+                return new WP_Error('thesis_ai_owner_edited', sprintf(
+                    __('Сторінку «%s» змінювали вручну в Elementor після AI. Щоб не втратити ваші зміни, правку не застосовано. Поставте галочку «Дозволити перезаписати ручні зміни», якщо згодні (буде копія для скасування).', 'thesis-ai-bridge'),
+                    (string)$post->post_title));
+            }
+            $raw = get_post_meta($page_id, '_elementor_data', true);
+            $snapshot = wp_json_encode([
+                'edit_id' => $edit_id,
+                'title' => (string)$post->post_title,
+                'data' => is_array($raw) ? wp_json_encode($raw) : (string)$raw,
+                'page_settings' => get_post_meta($page_id, '_elementor_page_settings', true),
+                'hash_before' => $current,
+                'saved_at' => gmdate('c'),
+            ]);
+            if (!is_string($snapshot)) {
+                return new WP_Error('thesis_ai_undo_failed', __('Could not keep an undo copy; edit not applied.', 'thesis-ai-bridge'));
+            }
+            update_post_meta($page_id, self::META_UNDO, wp_slash($snapshot));
+        }
+        $document = \Elementor\Plugin::$instance->documents->get($page_id, false);
+        if (!$document) {
+            return new WP_Error('thesis_ai_elementor_document_missing', __('Elementor could not open the page.', 'thesis-ai-bridge'));
+        }
+        if ($title !== (string)$post->post_title) {
+            $updated = wp_update_post(['ID' => $page_id, 'post_title' => $title], true);
+            if (is_wp_error($updated)) {
+                return $updated;
+            }
+        }
+        $saved = $document->save(['settings' => $settings, 'elements' => $sanitized]);
+        if (!$saved) {
+            return new WP_Error('thesis_ai_elementor_save_failed', __('Elementor rejected the document save.', 'thesis-ai-bridge'));
+        }
+        update_post_meta($page_id, '_wp_page_template', 'elementor_full_width');
+        clean_post_cache($page_id);
+        $hash = self::elementor_hash($page_id);
+        update_post_meta($page_id, self::META_AI_HASH, $hash);
+        $undo = json_decode((string)get_post_meta($page_id, self::META_UNDO, true), true);
+        if (is_array($undo) && ($undo['edit_id'] ?? '') === $edit_id) {
+            $undo['hash_after'] = $hash;
+            update_post_meta($page_id, self::META_UNDO, wp_slash((string)wp_json_encode($undo)));
+        }
+        return [
+            'id' => $page_id, 'slug' => $slug, 'status' => (string)get_post_status($page_id),
+            'url' => (string)get_permalink($page_id), 'edit_url' => (string)$document->get_edit_url(),
+            'built_with_elementor' => true, 'changed' => true, 'edit_id' => $edit_id,
+        ];
+    }
+
+    /** Restore the undo copy of one page; refuses if the page changed after the edit. */
+    public static function undo_page_edit(int $page_id, string $edit_id): true|WP_Error {
+        $post = get_post($page_id);
+        if (!$post instanceof WP_Post || (string)get_post_meta($page_id, '_thesis_ai_generated', true) !== '1') {
+            return new WP_Error('thesis_ai_undo_missing', __('AI page for undo not found.', 'thesis-ai-bridge'));
+        }
+        $undo = json_decode((string)get_post_meta($page_id, self::META_UNDO, true), true);
+        if (!is_array($undo) || ($undo['edit_id'] ?? '') !== $edit_id || !isset($undo['data'])) {
+            return new WP_Error('thesis_ai_undo_missing', sprintf(__('Для сторінки «%s» немає копії цієї правки.', 'thesis-ai-bridge'), (string)$post->post_title));
+        }
+        $after = (string)($undo['hash_after'] ?? '');
+        if ($after !== '' && !hash_equals($after, self::elementor_hash($page_id))) {
+            return new WP_Error('thesis_ai_undo_conflict', sprintf(__('Сторінку «%s» змінили після правки; скасування пропущено, щоб не втратити нові зміни.', 'thesis-ai-bridge'), (string)$post->post_title));
+        }
+        update_post_meta($page_id, '_elementor_data', wp_slash((string)$undo['data']));
+        if (isset($undo['page_settings']) && is_array($undo['page_settings'])) {
+            update_post_meta($page_id, '_elementor_page_settings', $undo['page_settings']);
+        }
+        if (!empty($undo['title']) && (string)$undo['title'] !== (string)$post->post_title) {
+            wp_update_post(['ID' => $page_id, 'post_title' => sanitize_text_field((string)$undo['title'])]);
+        }
+        delete_post_meta($page_id, self::META_UNDO);
+        clean_post_cache($page_id);
+        update_post_meta($page_id, self::META_AI_HASH, self::elementor_hash($page_id));
+        if (class_exists('\\Elementor\\Plugin') && isset(\Elementor\Plugin::$instance->files_manager)) {
+            \Elementor\Plugin::$instance->files_manager->clear_cache();
+        }
+        return true;
     }
 
     private static function sanitize_elementor_elements(array $elements, int $depth, int &$count): array|WP_Error {

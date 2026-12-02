@@ -23,9 +23,10 @@ class Settings(BaseSettings):
 
     # Per-build guardrails. These are intentionally conservative for prototype
     # development; they can be raised explicitly in Render if needed.
-    max_build_cost_usd: float = 0.50
-    max_total_llm_tokens: int = 30_000
-    max_llm_calls: int = 10
+    # v0.18: 30k tokens left no room for the v0.15 art director on a 3-page site.
+    max_build_cost_usd: float = 1.00
+    max_total_llm_tokens: int = 80_000
+    max_llm_calls: int = 16
     max_repair_loops: int = 1
     enable_llm_repair_escalation: bool = True
     # Standard business sites use the deterministic Implementation Agent compiler.
@@ -39,6 +40,12 @@ class Settings(BaseSettings):
     # v0.13: one image per image-friendly section, capped per build (cost guard).
     max_images_per_build: int = 10
     image_generation_concurrency: int = 3
+    # v0.15: render the draft, let an art-director model review screenshots and
+    # apply bounded fixes. Never blocks a build (skips when Chromium/budget missing).
+    enable_visual_qa: bool = True
+    visual_qa_rounds: int = 1
+    openai_vision_model: str = ""          # empty -> design model
+    visual_qa_min_tokens_left: int = 9000  # skip the AI critic if the build budget is lower
 
     # Legacy push settings retained only for old CLI/tests. v0.6+ WordPress Pull
     # execution means the cloud backend does not call WordPress to mutate it.

@@ -32,6 +32,8 @@ class CreativeFoundation(BaseModel):
     candidates: list[CreativeDirection] = Field(min_length=2, max_length=3)
     selected_direction_id: str
     selection_reason: str = Field(min_length=12, max_length=500)
+    # v0.18: id of the taste-library option the concept develops (validated later).
+    art_direction: str = Field(default="", max_length=40)
 
     @model_validator(mode="after")
     def verify_choice(self) -> "CreativeFoundation":

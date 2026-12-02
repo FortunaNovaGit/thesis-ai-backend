@@ -90,6 +90,11 @@ class MediaRecompileRequest(BaseModel):
     media_job_id: str = Field(min_length=30, max_length=48)
     site_snapshot: dict[str, Any]
 
+class EditRequest(BaseModel):
+    base_plan_job_id: str = Field(min_length=30, max_length=48)
+    instruction: str = Field(min_length=3, max_length=600)
+    site_snapshot: dict[str, Any]
+
 class VerifyRequest(BaseModel):
     # Send plan_job_id instead of the often multi-megabyte Elementor plan.
     plan_job_id: str | None = None
@@ -165,6 +170,9 @@ async def health() -> dict[str, Any]:
         "rich_sections": "rich_visual_system_v1",
         "cyrillic_font_guard": True,
         "auto_imagery": "section_slots_v1",
+        "site_chrome": "designed_header_footer_v1",
+        "visual_review": "art_director_v1" if settings.enable_visual_qa else "disabled",
+        "site_edits": "edits_by_words_v1",
         "max_images_per_build": settings.max_images_per_build,
         "media_pipeline": "opt_in_ai_concepts_3_assets_v1",
         "image_generation_enabled": settings.enable_image_generation,
@@ -295,6 +303,8 @@ async def start_plan(site_id: str, payload: PullPlanRequest, authorization: str 
             return response
     # A different backend process (or a restart) may have accepted the plan.
     existing = repository.active(site_id)
+    if existing and existing.get("kind") == "edit":
+        raise HTTPException(409, "An edit by words is still running; wait for it to finish.")
     if existing and existing.get("job_id") not in _plan_tasks:
         # Reuse the same durable plan, not an expensive duplicate LLM request.
         _resume_if_needed(existing, site_id)
@@ -324,6 +334,60 @@ async def start_plan(site_id: str, payload: PullPlanRequest, authorization: str 
     return _public_job(job)
 
 
+async def _run_edit_job(job_id: str, site_id: str, payload: EditRequest) -> None:
+    from .site_edits import run_edit
+    job = _plan_jobs[job_id]
+    job.update({"status": "running", "stage": "edit_interpret", "progress": 5, "updated_at": _utcnow()})
+    _save_job(job)
+
+    async def progress(stage: str, pct: int, detail: str) -> None:
+        current = _plan_jobs.get(job_id)
+        if current:
+            current.update({"stage": stage, "progress": pct, "detail": detail, "updated_at": _utcnow()})
+            _save_job(current)
+
+    try:
+        base_job = _get_job(payload.base_plan_job_id, site_id)
+        if not base_job or base_job.get("status") != "completed" or not isinstance(base_job.get("result"), dict):
+            raise RuntimeError("Базовий план сайту не знайдено на backend. Запустіть нову збірку.")
+        snapshot = SiteSnapshot.model_validate(payload.site_snapshot)
+        bundle = await run_edit(base_job["result"], payload.instruction, snapshot, settings=settings, edit_id=job_id,
+                                base_job_id=payload.base_plan_job_id, progress=progress)
+        job.update({"status": "completed", "stage": "plan_ready", "progress": 100, "detail": "Edit plan is ready",
+                    "result": bundle, "finished_at": _utcnow(), "updated_at": _utcnow()})
+    except Exception as exc:  # noqa: BLE001
+        job.update({"status": "failed", "stage": "failed", "detail": str(exc), "error": str(exc),
+                    "finished_at": _utcnow(), "updated_at": _utcnow()})
+    finally:
+        _save_job(job)
+        if _active_plan_by_site.get(site_id) == job_id:
+            _active_plan_by_site.pop(site_id, None)
+        _plan_tasks.pop(job_id, None)
+
+
+@app.post("/v2/sites/{site_id}/edits", status_code=202)
+async def start_edit(site_id: str, payload: EditRequest, authorization: str | None = Header(default=None)):
+    """v0.16 edit by words. The result is polled like a plan: GET /plans/{job_id}."""
+    _credentials(site_id, authorization)
+    _body_size(payload, settings.max_snapshot_bytes)
+    active_id = _active_plan_by_site.get(site_id)
+    active = _get_job(active_id, site_id) if active_id else repository.active(site_id)
+    if active and active.get("status") in {"queued", "running"}:
+        raise HTTPException(409, "Зачекайте: на сайті вже виконується збірка або інша правка.")
+    base = _get_job(payload.base_plan_job_id, site_id)
+    if not base or base.get("status") != "completed" or not isinstance(base.get("result"), dict):
+        raise HTTPException(409, "Базовий план сайту не знайдено на backend. Запустіть нову збірку.")
+    job_id = str(uuid.uuid4())
+    job = {"job_id": job_id, "site_id": site_id, "kind": "edit", "status": "queued", "stage": "queued", "progress": 0,
+           "detail": "Edit queued", "created_at": _utcnow(), "updated_at": _utcnow(), "result": None, "error": None,
+           "_payload": payload.model_dump(mode="json")}
+    _plan_jobs[job_id] = job
+    _save_job(job)
+    _active_plan_by_site[site_id] = job_id
+    _plan_tasks[job_id] = asyncio.create_task(_run_edit_job(job_id, site_id, payload))
+    return _public_job(job)
+
+
 def _resume_if_needed(job: dict[str, Any], site_id: str) -> None:
     """Resume unfinished planning after a single-worker backend restart.
 
@@ -340,6 +404,9 @@ def _resume_if_needed(job: dict[str, Any], site_id: str) -> None:
         return
     _plan_jobs[job_id] = job
     _active_plan_by_site[site_id] = job_id
+    if job.get("kind") == "edit":
+        _plan_tasks[job_id] = asyncio.create_task(_run_edit_job(job_id, site_id, EditRequest.model_validate(stored_payload)))
+        return
     _plan_tasks[job_id] = asyncio.create_task(_run_plan_job(job_id, site_id, PullPlanRequest.model_validate(stored_payload)))
 
 

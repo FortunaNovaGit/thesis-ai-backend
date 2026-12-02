@@ -94,8 +94,16 @@ class JobRepository:
     def cleanup(self, retention_days: int) -> int:
         cutoff = _now() - timedelta(days=max(1, retention_days))
         with self.engine.begin() as con:
+            # v0.16: the newest completed plan of every site is the base for
+            # "edits by words"; it is never expired, whatever its age.
+            rows = con.execute(select(_jobs.c.job_id, _jobs.c.site_id).where(_jobs.c.status == "completed")
+                               .order_by(_jobs.c.updated_at.desc())).all()
+            keep: dict[str, str] = {}
+            for job_id, site in rows:
+                keep.setdefault(site, job_id)
             a = con.execute(delete(_jobs).where(_jobs.c.updated_at < cutoff,
-                _jobs.c.status.notin_(["running", "queued"])))
+                _jobs.c.status.notin_(["running", "queued"]),
+                _jobs.c.job_id.notin_(list(keep.values()) or [""])))
             b = con.execute(delete(_verifications).where(_verifications.c.created_at < cutoff))
         return (a.rowcount or 0) + (b.rowcount or 0)
 

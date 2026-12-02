@@ -16,6 +16,27 @@ def luminance(color: str) -> float:
     return sum(x*y for x,y in zip(linear, (.2126, .7152, .0722)))
 
 
+def readable_on(fg: str, bg: str, minimum: float = 4.5) -> str:
+    """Keep the hue of ``fg`` but darken/lighten it until it reads on ``bg``.
+
+    v0.15: the visual review measured 2.6:1 for accent-coloured eyebrows on
+    light paper; small text needs 4.5:1 (WCAG AA), large text 3:1.
+    """
+    try:
+        if contrast(fg, bg) >= minimum:
+            return fg
+    except (ValueError, TypeError, IndexError):
+        return fg
+    target = (0, 0, 0) if luminance(bg) > 0.4 else (255, 255, 255)
+    r, g, b = (int(fg[i:i + 2], 16) for i in (1, 3, 5))
+    for step in range(1, 21):
+        t = step / 20
+        mixed = "#{:02X}{:02X}{:02X}".format(*(round(c + (tc - c) * t) for c, tc in zip((r, g, b), target)))
+        if contrast(mixed, bg) >= minimum:
+            return mixed
+    return "#000000" if target == (0, 0, 0) else "#FFFFFF"
+
+
 def contrast(a: str, b: str) -> float:
     x, y = sorted((luminance(a), luminance(b)), reverse=True)
     return (x+.05)/(y+.05)

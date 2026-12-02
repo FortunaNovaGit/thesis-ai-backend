@@ -19,6 +19,10 @@ SKILLS: dict[AgentRole, list[dict[str, str]]] = {
         {"name": "plugin-selection", "type": "project", "purpose": "Inspect installed plugins first, reuse existing approved capabilities, and choose only approved compatible free plugins when gaps remain."},
     ],
     AgentRole.DESIGN: [
+        {"name": "taste-library-art-direction", "type": "project", "purpose": "Ten reviewed art directions with type pairs, palettes, rhythm, a signature move and anti-patterns (app/taste_library.py)."},
+        {"name": "niche-and-mood-mapping", "type": "project", "purpose": "Match the business niche and the owner's chosen mood to fitting directions."},
+        {"name": "brand-copywriting", "type": "project", "purpose": "Specific headlines, concrete verbs, varied rhythm and action CTAs in one consistent voice."},
+        {"name": "anti-template-review", "type": "project", "purpose": "Avoid template tells: repeated presentations, icon-card salads, generic phrases, category-only hero."},
         {"name": "wp-block-themes", "type": "official-wordpress", "purpose": "Design with theme.json, templates, patterns and global styles."},
         {"name": "frontend-design", "type": "reviewed-community-or-project", "purpose": "Create hierarchy, spacing, layout and responsive rules."},
         {"name": "web-accessibility", "type": "reviewed-community-or-project", "purpose": "Design for contrast, headings, labels and keyboard use."},

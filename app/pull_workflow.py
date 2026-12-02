@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 import secrets
+from .agents.runtime import call_design
 from typing import Any
 
 from .content_quality import audit_experience
 from .editorial_repair import repair_duplicate_headings
 from .generative_design import validate_creative_layout
+from . import taste_library
 from .agents.runtime import (
     AgentRuntime,
     architecture_to_application_spec,
@@ -102,7 +105,11 @@ class PullPlanningWorkflow:
 
         await report("architecture", 24, "Architect is designing information architecture and semantic capabilities")
         architecture: ArchitectureBundle = await self.agents.architect(brief, compact_site_summary(site_snapshot))
-        architecture = normalize_architecture(brief, architecture)
+        contract = site_snapshot.bridge_contract or {}
+        cf7 = site_snapshot.plugin_state("contact-form-7")
+        forms_possible = bool(cf7 and cf7.get("active")) or (
+            bool(contract.get("plugin_management_enabled")) and str(contract.get("filesystem_method", "")) == "direct")
+        architecture = normalize_architecture(brief, architecture, forms_possible=forms_possible)
         capability_resolutions = resolve_capabilities(architecture, site_snapshot, renderer)
         app_spec = architecture_to_application_spec(brief, architecture, capability_resolutions)
 
@@ -130,7 +137,7 @@ class PullPlanningWorkflow:
         await report("design", 46, "Design/Content/SEO agent is creating one coherent site-wide experience")
         creative_seed = secrets.token_hex(8)
         creative_brief = brief.model_copy(update={"creative_seed": creative_seed})
-        experience: ExperienceSpec = await self.agents.design(creative_brief, architecture)
+        experience: ExperienceSpec = await call_design(self.agents, creative_brief, architecture, user_request)
         experience = reconcile_experience(brief, architecture, experience)
         if experience.generation_contract == "creative_page_v093":
             # A typed CreativePage is authored copy. Never replace the creative
@@ -147,6 +154,8 @@ class PullPlanningWorkflow:
             # Never deploy obviously repeated, internal or unsafe visitor copy.
             details = "; ".join(f"{i.page}:section[{i.section_index}]:{i.code} ({i.detail[:70]})" for i in editorial_issues[:8])
             raise RuntimeError("Content quality gate blocked deployment: " + details)
+
+        experience, visual_review = await self._visual_review(brief, experience, site_snapshot, renderer, user_request, report)
 
         await report("implementation_plan", 64, "Builder agent is reviewing the deterministic implementation manifest")
         baseline = compile_build_plan(app_spec, experience, site_snapshot, renderer, user_request=user_request)
@@ -190,6 +199,8 @@ class PullPlanningWorkflow:
                                                     max_images=self.settings.max_images_per_build),
             "creative_direction": (experience.generative_design.selected().model_dump(mode="json")
                                    if experience.generative_design else None),
+            "visual_review": visual_review,
+            "art_direction": taste_library.label(experience.art_direction),
             "content_quality": {"passed": True, "issues": [], "repairs": [r.as_dict() for r in editorial_repairs], "checks": ["planning_copy", "duplicated_copy", "cta_links"]},
             "build_plan": build_plan.model_dump(mode="json"),
             "approved_actions": gated["allowed"],
@@ -202,6 +213,54 @@ class PullPlanningWorkflow:
             "budget": self.agents.budget_state(),
             "architecture_version": "artifact_pipeline_v4_commerce",
         }
+
+    async def _visual_review(self, brief, experience, site_snapshot, renderer, user_request, report):
+        """v0.15 designer's eyes. Mutates nothing on failure; returns a report."""
+        if renderer not in {"elementor", "auto"} or not self.settings.enable_visual_qa:
+            return experience, {"status": "skipped", "reason": "disabled"}
+        from .visual_review import openai_critic, run_visual_review
+        from .agents.runtime import safe_demo_products
+        await report("visual_review", 56, "Art director is reviewing rendered screenshots of the Home page")
+        tracker = getattr(self.agents, "budget", None)
+        model = self.settings.openai_vision_model or self.settings.model_router["design"]
+        direction = taste_library.get(experience.art_direction)
+        taste = taste_library.taste_report(experience)
+        critic_context = {"art_direction": taste_library.critic_brief(experience.art_direction), "taste_report": taste}
+        critic = None
+        if self.settings.resolved_agent_mode == "openai" and self.settings.openai_api_key:
+            async def critic(cap, specs):
+                return await openai_critic(cap, specs, api_key=self.settings.openai_api_key or "", model=model,
+                                           context=critic_context)
+
+        def can_call() -> bool:
+            if tracker is None:
+                return True
+            state = tracker.state()
+            return (state.remaining_calls >= 1 and state.remaining_tokens >= self.settings.visual_qa_min_tokens_left
+                    and state.remaining_cost_usd >= 0.03)
+
+        def record(usage: dict) -> None:
+            if tracker is not None:
+                tracker.record("visual_review", model, 1, usage.get("input_tokens", 0), usage.get("output_tokens", 0))
+                if hasattr(self.agents, "usage"):
+                    self.agents.usage = tracker.usage.model_copy(deep=True)
+
+        manifest = build_media_manifest(brief, experience, user_request, max_images=self.settings.max_images_per_build)
+        try:
+            improved, review = await asyncio.wait_for(run_visual_review(
+                experience, page_slug="home", media=list(site_snapshot.media), manifest=manifest,
+                product_names=safe_demo_products(user_request), critic=critic,
+                rounds=max(0, min(3, self.settings.visual_qa_rounds)), can_call=can_call, record=record), 240)
+        except asyncio.TimeoutError:
+            return experience, {"status": "unavailable", "reason": "visual review timed out"}
+        if direction is not None:
+            review["art_direction"] = {"id": direction.id, "name": direction.name}
+        review["taste_report"] = taste
+        # The improved copy must pass the same editorial gate as the original.
+        if improved is not experience and audit_experience(improved):
+            review.update(status="reverted", reason="fixes failed the content quality gate")
+            return experience, review
+        return improved, review
 
     @staticmethod
     def _latest_executions(executions: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -521,6 +580,8 @@ class PullPlanningWorkflow:
         seen: set[tuple[str, str]] = set()
         safe_retry = {
             "thesis-ai-bridge/elementor-ensure-draft-page",
+            "thesis-ai-bridge/elementor-apply-page-edit",
+            "thesis-ai-bridge/elementor-ensure-shop-part",
             "thesis-ai-bridge/ensure-draft-page",
             "thesis-ai-bridge/set-page-seo",
             "thesis-ai-bridge/update-site-identity",
@@ -582,7 +643,7 @@ class PullPlanningWorkflow:
 
         if repair_page_slugs:
             for candidate in build_plan.actions:
-                if candidate.ability not in {"thesis-ai-bridge/elementor-ensure-draft-page", "thesis-ai-bridge/ensure-draft-page", "thesis-ai-bridge/set-page-seo"}:
+                if candidate.ability not in {"thesis-ai-bridge/elementor-ensure-draft-page", "thesis-ai-bridge/elementor-apply-page-edit", "thesis-ai-bridge/ensure-draft-page", "thesis-ai-bridge/set-page-seo"}:
                     continue
                 if str(candidate.parameters.get("slug", "")) not in repair_page_slugs:
                     continue

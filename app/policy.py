@@ -45,6 +45,9 @@ class PolicyEngine:
         "thesis-ai-bridge/create-draft-page": Rule(RiskLevel.LOW, BUILD_ROLE),
         "thesis-ai-bridge/ensure-draft-page": Rule(RiskLevel.LOW, BUILD_ROLE),
         "thesis-ai-bridge/elementor-ensure-draft-page": Rule(RiskLevel.LOW, BUILD_ROLE),
+        # v0.16: only AI-owned pages, never hand-edited ones; Bridge keeps an undo copy.
+        "thesis-ai-bridge/elementor-apply-page-edit": Rule(RiskLevel.MEDIUM, BUILD_ROLE),
+        "thesis-ai-bridge/elementor-ensure-shop-part": Rule(RiskLevel.MEDIUM, BUILD_ROLE),
         "thesis-ai-bridge/set-page-seo": Rule(RiskLevel.LOW, BUILD_ROLE),
         "thesis-ai-bridge/update-page": Rule(RiskLevel.MEDIUM, BUILD_ROLE),
         "thesis-ai-bridge/set-homepage": Rule(RiskLevel.MEDIUM, BUILD_ROLE),

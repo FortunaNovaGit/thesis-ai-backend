@@ -1,0 +1,27 @@
+name: Backend and Bridge CI
+on:
+  push:
+  pull_request:
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install
+        run: pip install -e '.[dev]'
+      - name: Compile and test
+        run: |
+          python -m compileall -q app
+          python -m pytest -q
+          find plugin/thesis-ai-bridge -name '*.php' -print0 | xargs -0 -n1 php -l
+          node --check plugin/thesis-ai-bridge/assets/admin.js
+          php -d zend.assertions=1 -d assert.exception=1 plugin/thesis-ai-bridge/tests/brief_smoke.php
+      - name: Dependency audit
+        run: |
+          python -m pip install pip-audit
+          pip-audit -r <(pip freeze)
+        shell: bash

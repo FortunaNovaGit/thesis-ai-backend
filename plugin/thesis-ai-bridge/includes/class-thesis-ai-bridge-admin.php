@@ -20,6 +20,8 @@ final class Thesis_AI_Bridge_Admin {
         add_action('admin_post_thesis_ai_build', [self::class, 'build']);
         add_action('admin_post_thesis_ai_demo_build', [self::class, 'demo_build']);
         add_action('admin_post_thesis_ai_publish_build', [self::class, 'publish_build']);
+        add_action('admin_post_thesis_ai_edit', [self::class, 'edit']);
+        add_action('admin_post_thesis_ai_undo_edit', [self::class, 'undo_edit']);
         add_action('wp_ajax_thesis_ai_build_status', [self::class, 'build_status']);
         add_action('wp_ajax_thesis_ai_save_ui_state', [self::class, 'save_ui_state']);
         add_action('wp_ajax_thesis_ai_preflight', [self::class, 'preflight']);
@@ -291,6 +293,105 @@ final class Thesis_AI_Bridge_Admin {
         self::redirect_with_result('demo', $result);
     }
 
+    public static function edit(): void {
+        self::require_admin('thesis_ai_edit');
+        $instruction = isset($_POST['edit_instruction']) ? sanitize_textarea_field(wp_unslash((string)$_POST['edit_instruction'])) : '';
+        $result = Thesis_AI_Cloud::start_edit($instruction, !empty($_POST['allow_overwrite']));
+        self::redirect_with_result('edit', $result);
+    }
+
+    public static function undo_edit(): void {
+        self::require_admin('thesis_ai_undo_edit');
+        $result = Thesis_AI_Cloud::undo_last_edit();
+        self::redirect_with_result('undo_edit', $result);
+    }
+
+    /** v0.16 "Правки словами" card. */
+    private static function render_edit_card(bool $connected, array $active): void {
+        $base = Thesis_AI_Cloud::edit_base_job_id();
+        $busy = !empty($active['job_id']);
+        $edit = Thesis_AI_Cloud::last_edit();
+        echo '<section class="tai-card tai-edit-card" id="thesis-ai-edits"><div class="tai-card-head"><div><h2><span class="dashicons dashicons-edit-large"></span>'
+            . esc_html__('Правки словами', 'thesis-ai-bridge') . '</h2><p>'
+            . esc_html__('Напишіть, що змінити на готовому сайті. AI змінить лише це, перевірить результат і збереже копію для скасування.', 'thesis-ai-bridge')
+            . '</p></div></div>';
+        if (!$connected || $base === '') {
+            echo '<div class="tai-empty">' . esc_html($connected
+                ? __('Доступно після першої збірки сайту на Elementor у версії 0.16+.', 'thesis-ai-bridge')
+                : __('Спочатку підключіть AI Builder.', 'thesis-ai-bridge')) . '</div></section>';
+            return;
+        }
+        $examples = ['Зроби Hero темнішим', 'FAQ по центру і компактніше', 'Прибери секцію з командою',
+            'Акцентний колір зелений', 'Темний підвал і прозора шапка', 'Заголовок Hero «Цукерки ручної роботи»'];
+        echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="tai-edit-form">';
+        wp_nonce_field('thesis_ai_edit');
+        echo '<input type="hidden" name="action" value="thesis_ai_edit">';
+        echo '<textarea name="edit_instruction" rows="3" maxlength="600" required placeholder="' . esc_attr__('Наприклад: зроби перший екран темнішим, а заголовок більшим', 'thesis-ai-bridge') . '"' . ($busy ? ' disabled' : '') . '></textarea>';
+        echo '<div class="tai-edit-examples">';
+        foreach ($examples as $example) {
+            echo '<button type="button" class="tai-chip" data-edit-example="' . esc_attr($example) . '">' . esc_html($example) . '</button>';
+        }
+        echo '</div>';
+        echo '<label class="tai-edit-overwrite"><input type="checkbox" name="allow_overwrite" value="1"> '
+            . esc_html__('Дозволити перезаписати сторінки, які я змінював вручну в Elementor (копія для скасування збережеться)', 'thesis-ai-bridge') . '</label>';
+        echo '<p class="tai-edit-actions"><button class="button button-primary tai-primary"' . ($busy ? ' disabled' : '') . '>' . esc_html__('Застосувати правку', 'thesis-ai-bridge') . '</button>';
+        echo '<small>' . esc_html__('Опубліковані сторінки залишаться опублікованими. Текст AI може лише використовувати факти, що вже є на сторінці або написані вами.', 'thesis-ai-bridge') . '</small></p>';
+        echo '</form>';
+        if ($edit) {
+            self::render_edit_report($edit, $busy);
+        }
+        echo '</section>';
+    }
+
+    private static function render_edit_report(array $edit, bool $busy): void {
+        $report = (array)($edit['report'] ?? []);
+        $status = (string)($edit['status'] ?? '');
+        $labels = ['applied' => __('Застосовано', 'thesis-ai-bridge'), 'no_change' => __('Без змін', 'thesis-ai-bridge'),
+            'failed' => __('Не застосовано', 'thesis-ai-bridge'), 'undone' => __('Скасовано', 'thesis-ai-bridge')];
+        echo '<div class="tai-edit-report is-' . esc_attr($status) . '">';
+        echo '<div class="tai-edit-report-head"><span class="tai-status-pill">' . esc_html($labels[$status] ?? $status) . '</span><strong>«'
+            . esc_html(self::truncate((string)($edit['instruction'] ?? ''), 140)) . '»</strong><small>' . esc_html(self::format_datetime((string)($edit['at'] ?? ''))) . '</small></div>';
+        echo '<p>' . esc_html((string)($edit['message'] ?? '')) . '</p>';
+        if (!empty($report['summary'])) {
+            echo '<p class="tai-edit-summary">' . esc_html((string)$report['summary']) . '</p>';
+        }
+        $applied = (array)($report['applied'] ?? []);
+        if ($applied && $status !== 'no_change') {
+            echo '<ul class="tai-edit-list ok">';
+            foreach (array_slice($applied, 0, 12) as $item) {
+                echo '<li>✓ ' . esc_html((string)($item['label'] ?? $item['op'] ?? '')) . '</li>';
+            }
+            echo '</ul>';
+        }
+        $rejected = (array)($report['rejected'] ?? []);
+        if ($rejected) {
+            echo '<ul class="tai-edit-list no">';
+            foreach (array_slice($rejected, 0, 12) as $item) {
+                echo '<li>✕ ' . esc_html((string)($item['label'] ?? '')) . ' — ' . esc_html((string)($item['reason'] ?? '')) . '</li>';
+            }
+            echo '</ul>';
+        }
+        foreach (array_merge((array)($report['unsupported'] ?? []), (array)($edit['failed'] ?? []), (array)($edit['undo_skipped'] ?? [])) as $note) {
+            echo '<p class="tai-edit-note">' . esc_html((string)$note) . '</p>';
+        }
+        $visual = (array)($report['visual_check'] ?? []);
+        if (($visual['status'] ?? '') === 'done') {
+            $warn = (array)($visual['new_warnings'] ?? []);
+            echo '<p class="tai-edit-check">' . esc_html($warn
+                ? sprintf(__('Перевірка рендеру: верстка ціла, але є зауваження (%s) — перегляньте сторінку.', 'thesis-ai-bridge'), implode(', ', $warn))
+                : __('Перевірка рендеру: нових дефектів верстки не знайдено.', 'thesis-ai-bridge')) . '</p>';
+        } elseif (($visual['status'] ?? '') === 'unavailable') {
+            echo '<p class="tai-edit-check">' . esc_html__('Перевірку рендеру не виконано (Chromium недоступний на backend). Перегляньте сторінку самі.', 'thesis-ai-bridge') . '</p>';
+        }
+        if ($status === 'applied' && !empty($edit['undo_available'])) {
+            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="tai-edit-undo">';
+            wp_nonce_field('thesis_ai_undo_edit');
+            echo '<input type="hidden" name="action" value="thesis_ai_undo_edit"><button class="button"' . ($busy ? ' disabled' : '') . '>'
+                . esc_html__('↶ Скасувати цю правку', 'thesis-ai-bridge') . '</button></form>';
+        }
+        echo '</div>';
+    }
+
     public static function publish_build(): void {
         self::require_admin('thesis_ai_publish_build');
         $result = Thesis_AI_Cloud::publish_last_build();
@@ -331,7 +432,12 @@ final class Thesis_AI_Bridge_Admin {
         $model = (string)($connection['model'] ?? ($last_build['model'] ?? ''));
         $model_router = (array)($connection['model_router'] ?? ($last_build['model_router'] ?? []));
         ?>
-        <div class="wrap thesis-ai-app" id="thesis-ai-app" data-stage="<?php echo esc_attr($stage); ?>">
+        <?php
+        $running = !empty($active_build['job_id']);
+        $has_site = !$running && $connected && !empty($last_build['pages']);
+        $mode = !$connected ? 'onboard' : ($running ? 'running' : ($has_site ? 'ready' : 'create'));
+        ?>
+        <div class="wrap thesis-ai-app tai-v17" id="thesis-ai-app" data-stage="<?php echo esc_attr($stage); ?>" data-mode="<?php echo esc_attr($mode); ?>">
             <?php if ($message) : ?><div class="notice notice-success is-dismissible"><p><?php echo esc_html($message); ?></p></div><?php endif; ?>
             <?php if ($error) : ?><div class="notice notice-error is-dismissible"><p><?php echo esc_html($error); ?></p></div><?php endif; ?>
 
@@ -339,8 +445,8 @@ final class Thesis_AI_Bridge_Admin {
                 <div class="tai-brand">
                     <span class="tai-brand-mark"><span class="dashicons dashicons-superhero-alt"></span></span>
                     <div>
-                        <h1>AI Website Builder</h1>
-                        <p><?php echo esc_html__('Створюйте професійні WordPress-сайти за допомогою мультиагентної системи', 'thesis-ai-bridge'); ?></p>
+                        <h1>Thesis AI <span>Конструктор сайтів</span></h1>
+                        <p><?php echo esc_html__('Опишіть бізнес — AI спланує сторінки, напише тексти, створить дизайн і збере сайт в Elementor.', 'thesis-ai-bridge'); ?></p>
                     </div>
                 </div>
                 <div class="tai-site-pill">
@@ -350,25 +456,24 @@ final class Thesis_AI_Bridge_Admin {
             </section>
 
             <div class="tai-top-status">
-                <span class="tai-badge <?php echo $connected ? 'is-success' : 'is-danger'; ?>"><i></i><?php echo esc_html($connected ? __('Backend підключено', 'thesis-ai-bridge') : __('Backend не підключено', 'thesis-ai-bridge')); ?></span>
-                <?php if ($agent_mode !== '') : ?><span class="tai-badge"><span class="dashicons dashicons-admin-generic"></span><?php echo esc_html('Mode: ' . $agent_mode); ?></span><?php endif; ?>
-                <?php if ($model !== '') : ?><span class="tai-badge"><span class="dashicons dashicons-editor-code"></span><?php echo esc_html($model === 'multi-model' ? __('Multi-model router', 'thesis-ai-bridge') : $model); ?></span><?php endif; ?>
-                <span class="tai-badge is-success"><span class="dashicons dashicons-database"></span><?php echo esc_html__('Стан зберігається', 'thesis-ai-bridge'); ?></span>
+                <span class="tai-badge <?php echo $connected ? 'is-success' : 'is-danger'; ?>"><i></i><?php echo esc_html($connected ? __('AI-сервіс підключено', 'thesis-ai-bridge') : __('AI-сервіс не підключено', 'thesis-ai-bridge')); ?></span>
+                <?php if ($agent_mode === 'mock') : ?><span class="tai-badge is-warning"><span class="dashicons dashicons-info-outline"></span><?php echo esc_html__('Демо-режим без OpenAI: тексти шаблонні', 'thesis-ai-bridge'); ?></span><?php endif; ?>
                 <?php if ($connected && array_key_exists('stable_connection_tokens', $connection) && empty($connection['stable_connection_tokens'])) : ?>
                     <span class="tai-badge is-warning"><span class="dashicons dashicons-update"></span><?php echo esc_html__('Token auto-repair', 'thesis-ai-bridge'); ?></span>
                 <?php endif; ?>
-                <span class="tai-badge"><span class="dashicons dashicons-wordpress"></span><?php echo esc_html('Bridge ' . THESIS_AI_BRIDGE_VERSION); ?></span>
+                <span class="tai-badge tai-badge-quiet"><?php echo esc_html('v' . THESIS_AI_BRIDGE_VERSION); ?></span>
                 <details class="tai-connection-menu">
-                    <summary><?php echo esc_html__('З’єднання', 'thesis-ai-bridge'); ?></summary>
+                    <summary><span class="dashicons dashicons-admin-links"></span><?php echo esc_html__('Підключення', 'thesis-ai-bridge'); ?></summary>
                     <div class="tai-popover">
                         <?php self::render_connection_controls($connected, $backend_url, $connection); ?>
                     </div>
                 </details>
             </div>
 
-            <div class="tai-main-grid">
+            <?php self::render_journey($mode, $last_build); ?>
+            <?php ob_start(); ?>
                 <section class="tai-card tai-create-card">
-                    <div class="tai-card-head"><div><h2><span class="dashicons dashicons-superhero"></span><?php echo esc_html__('Створити новий сайт', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Опишіть результат людською мовою. Агенти проаналізують вимоги, підберуть capabilities та побудують сайт.', 'thesis-ai-bridge'); ?></p></div></div>
+                    <div class="tai-card-head"><div><h2><span class="dashicons dashicons-superhero"></span><?php echo esc_html__('Створити новий сайт', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Розкажіть про бізнес, аудиторію і які сторінки потрібні. Чим конкретніше — тим кращий сайт.', 'thesis-ai-bridge'); ?></p></div></div>
                     <form id="thesis-ai-build-form" method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
                         <input type="hidden" name="action" value="<?php echo $connected ? 'thesis_ai_build' : 'thesis_ai_demo_build'; ?>">
                         <?php wp_nonce_field($connected ? 'thesis_ai_build' : 'thesis_ai_demo_build'); ?>
@@ -376,8 +481,9 @@ final class Thesis_AI_Bridge_Admin {
                             <textarea id="thesis-ai-prompt" name="website_prompt" maxlength="6000" placeholder="Наприклад: Створи сучасний сайт стоматологічної клініки українською. Потрібні Головна, Послуги, Лікарі, Про нас, Контакти та форма запису. Світлий дизайн, сині акценти, SEO." required><?php echo esc_textarea($prompt); ?></textarea>
                             <span id="thesis-ai-prompt-count" class="tai-counter"><?php echo esc_html((string)self::text_length($prompt)); ?>/6000</span>
                         </div>
+                        <?php self::render_prompt_helpers((string)($brief['style'] ?? '')); ?>
                         <details class="tai-brief-panel" id="tai-brief-panel" <?php echo array_filter(array_diff_key($brief, ['media_mode' => 1, 'media_mode_v' => 1]), static fn($v) => (string)$v !== '' && (string)$v !== 'unsure') ? 'open' : ''; ?>>
-                            <summary><span class="dashicons dashicons-admin-settings"></span><strong>Уточнити результат</strong><small>Необов'язково · більше конкретики — менше здогадів</small></summary>
+                            <summary><span class="dashicons dashicons-admin-settings"></span><strong>Деталі бренду</strong><small>Необов'язково · кольори, фото, реальні факти</small></summary>
                             <div class="tai-brief-body">
                                 <p class="tai-brief-intro">Промпту достатньо для старту. Заповнюйте лише те, що знаєте: AI сам створить композицію, але не повинен вигадувати факти про бізнес.</p>
                                 <div class="tai-brief-grid">
@@ -391,7 +497,7 @@ final class Thesis_AI_Bridge_Admin {
                                     <label class="tai-brief-wide"><span>Реальні назви демотоварів (не більше 4)</span><textarea name="brief_products" rows="3" maxlength="480" placeholder="Асорті 16 цукерок&#10;Асорті 24 цукерки"><?php echo esc_textarea((string)($brief['products'] ?? '')); ?></textarea><small>Одна назва на рядок. Це створить лише чернетки товарів, без вигаданих цін, складу чи залишків. Якщо назв немає — залиш поле порожнім.</small></label>
                                     <div class="tai-brief-wide tai-media-choice"><strong>AI-зображення для сайту</strong><p>За замовчуванням AI сам створює ілюстративні зображення для кожної сторінки й секції, де немає власних фото: Hero, колекція, історія, кроки, FAQ, контакти, фінальна смуга. Ваше обране фото завжди має пріоритет. Зображення завантажуються в Медіафайли і лишаються звичайними віджетами Elementor — їх можна замінити. Це НЕ фотографії реальних товарів.</p><?php $media_mode = Thesis_AI_Cloud::brief_media_mode((array)$brief); ?><label><span>Режим зображень</span><select name="brief_media_mode"><option value="auto" <?php selected($media_mode, 'auto'); ?>>Автоматично: AI-зображення всюди, де немає власних фото (рекомендовано)</option><option value="reuse_only" <?php selected($media_mode, 'reuse_only'); ?>>Лише власні / наявні фотографії (без витрат на зображення)</option></select></label><small>Платно: до 10 зображень за запуск (окремо від бюджету текстових агентів). Потрібні OPENAI_API_KEY та ENABLE_IMAGE_GENERATION=true на Render — інакше сайт збудується без AI-зображень, з типографічною композицією.</small></div>
                                     <label><span>Власні зображення</span><select name="brief_assets"><option value="unsure" <?php selected((string)($brief['assets'] ?? 'unsure'), 'unsure'); ?>>Ще не визначено</option><option value="existing" <?php selected((string)($brief['assets'] ?? ''), 'existing'); ?>>Є в медіабібліотеці WordPress</option><option value="none" <?php selected((string)($brief['assets'] ?? ''), 'none'); ?>>Поки немає</option></select></label>
-                                    <label><span>Візуальний характер</span><input type="text" name="brief_style" maxlength="160" placeholder="AI обирає сам або коротка творча підказка" value="<?php echo esc_attr((string)($brief['style'] ?? '')); ?>"></label>
+                                    <label><span>Візуальний характер</span><input type="text" name="brief_style" id="tai-brief-style" maxlength="160" placeholder="AI обирає сам або коротка творча підказка" value="<?php echo esc_attr((string)($brief['style'] ?? '')); ?>"></label>
                                     <label><span>Брендові кольори, за бажанням</span><input type="text" name="brief_colors" pattern="#[0-9a-fA-F]{6}(,\s*#[0-9a-fA-F]{6}){0,3}" placeholder="#35221D, #EACD9B" value="<?php echo esc_attr((string)($brief['colors'] ?? '')); ?>"><small>HEX, до чотирьох кольорів. Без заповнення палітру обирає AI.</small></label>
                                     <label class="tai-brief-wide"><span>Лише підтверджені факти</span><textarea name="brief_facts" rows="3" maxlength="480" placeholder="Наприклад, назви реальних товарів, підтверджені особливості виробництва, адреса — тільки якщо достовірно відома"><?php echo esc_textarea((string)($brief['facts'] ?? '')); ?></textarea></label>
                                 </div>
@@ -403,77 +509,219 @@ final class Thesis_AI_Bridge_Admin {
                             <div class="tai-build-options">
                                 <label class="tai-field"><span><?php echo esc_html__('Конструктор сторінок', 'thesis-ai-bridge'); ?></span><select id="thesis-ai-renderer" name="renderer"><option value="elementor" <?php selected($renderer, 'elementor'); ?>>Elementor Free</option><option value="gutenberg" <?php selected($renderer, 'gutenberg'); ?>>Gutenberg</option><option value="auto" <?php selected($renderer, 'auto'); ?>>Auto</option></select></label>
                                 <div class="tai-checks">
-                                    <label><input id="thesis-ai-allow-plugins" type="checkbox" name="allow_approved_plugins" value="1" <?php checked($allow_plugins); ?>><span><?php echo esc_html__('Автоматично встановлювати потрібні approved plugins', 'thesis-ai-bridge'); ?></span></label>
-                                    <label><input id="thesis-ai-allow-setup" type="checkbox" name="allow_site_setup" value="1" <?php checked($allow_setup); ?>><span><?php echo esc_html__('Автоматично налаштовувати тему, SEO і структуру сайту', 'thesis-ai-bridge'); ?></span></label>
+                                    <label><input id="thesis-ai-allow-plugins" type="checkbox" name="allow_approved_plugins" value="1" <?php checked($allow_plugins); ?>><span><?php echo esc_html__('Дозволити встановити потрібні плагіни (Elementor, WooCommerce, Contact Form 7)', 'thesis-ai-bridge'); ?></span></label>
+                                    <label><input id="thesis-ai-allow-setup" type="checkbox" name="allow_site_setup" value="1" <?php checked($allow_setup); ?>><span><?php echo esc_html__('Дозволити налаштувати тему, меню, головну сторінку і SEO', 'thesis-ai-bridge'); ?></span></label>
                                 </div>
                             </div>
                         <?php endif; ?>
                         <div class="tai-actions">
-                            <button type="submit" class="button button-primary tai-primary" <?php disabled(!empty($active_build['job_id'])); ?>><span class="dashicons dashicons-superhero"></span><?php echo esc_html($connected ? (!empty($active_build['job_id']) ? __('Build уже виконується…', 'thesis-ai-bridge') : __('Створити сайт', 'thesis-ai-bridge')) : __('Спробувати локальне демо', 'thesis-ai-bridge')); ?><span class="dashicons dashicons-arrow-right-alt2"></span></button>
-                            <?php if ($connected) : ?><button type="button" class="button tai-secondary" id="thesis-ai-preflight"><span class="dashicons dashicons-search"></span><?php echo esc_html__('Прогнати preflight', 'thesis-ai-bridge'); ?></button><?php endif; ?>
+                            <button type="submit" class="button button-primary tai-primary" <?php disabled(!empty($active_build['job_id'])); ?>><span class="dashicons dashicons-superhero"></span><?php echo esc_html($connected ? (!empty($active_build['job_id']) ? __('Сайт уже створюється…', 'thesis-ai-bridge') : __('Створити сайт', 'thesis-ai-bridge')) : __('Спробувати локальне демо', 'thesis-ai-bridge')); ?><span class="dashicons dashicons-arrow-right-alt2"></span></button>
+                            <?php if ($connected) : ?><button type="button" class="button tai-secondary" id="thesis-ai-preflight"><span class="dashicons dashicons-search"></span><?php echo esc_html__('Перевірити готовність', 'thesis-ai-bridge'); ?></button><?php endif; ?>
                             <span id="thesis-ai-autosave" class="tai-autosave"><?php echo esc_html__('Чернетка зберігається автоматично', 'thesis-ai-bridge'); ?></span>
                         </div>
                     </form>
-                    <?php if ($preflight) : ?><div class="tai-preflight" id="thesis-ai-preflight-result"><strong><?php echo esc_html__('Останній preflight:', 'thesis-ai-bridge'); ?></strong> <?php echo esc_html(sprintf(__('%1$d сторінок · %2$d plugins · %3$d фото у бібліотеці', 'thesis-ai-bridge'), (int)($preflight['pages'] ?? 0), (int)($preflight['plugins'] ?? 0), (int)($preflight['image_count'] ?? 0))); ?></div><?php else : ?><div class="tai-preflight" id="thesis-ai-preflight-result" hidden></div><?php endif; ?>
+                    <?php if ($preflight) : ?><div class="tai-preflight" id="thesis-ai-preflight-result"><strong><?php echo esc_html__('Перевірка готовності:', 'thesis-ai-bridge'); ?></strong> <?php echo esc_html(sprintf(__('%1$d сторінок · %2$d плагінів · %3$d фото в Медіатеці', 'thesis-ai-bridge'), (int)($preflight['pages'] ?? 0), (int)($preflight['plugins'] ?? 0), (int)($preflight['image_count'] ?? 0))); ?></div><?php else : ?><div class="tai-preflight" id="thesis-ai-preflight-result" hidden></div><?php endif; ?>
                 </section>
+            <?php $block_create = (string)ob_get_clean(); ob_start(); ?>
 
                 <section class="tai-card tai-process-card <?php echo !empty($active_build['job_id']) ? 'is-running' : ''; ?>" id="thesis-ai-process">
-                    <div class="tai-card-head"><div><h2><span class="dashicons dashicons-update"></span><?php echo esc_html__('Процес створення сайту', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Стан зберігається у WordPress і не губиться після оновлення сторінки.', 'thesis-ai-bridge'); ?></p></div><span class="tai-status-pill" id="thesis-ai-build-pill"><?php echo esc_html(!empty($active_build['job_id']) ? __('У процесі', 'thesis-ai-bridge') : (($last_build['status'] ?? '') === 'passed' ? __('Завершено', 'thesis-ai-bridge') : __('Готово', 'thesis-ai-bridge'))); ?></span></div>
+                    <div class="tai-card-head"><div><h2><span class="dashicons dashicons-update"></span><?php echo esc_html__('Створюємо ваш сайт', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Можна закрити вкладку — робота продовжиться у фоні, прогрес збережеться.', 'thesis-ai-bridge'); ?></p></div><span class="tai-status-pill" id="thesis-ai-build-pill"><?php echo esc_html(!empty($active_build['job_id']) ? __('У процесі', 'thesis-ai-bridge') : (($last_build['status'] ?? '') === 'passed' ? __('Завершено', 'thesis-ai-bridge') : __('Готово', 'thesis-ai-bridge'))); ?></span></div>
                     <?php self::render_steps($stage); ?>
                     <div class="tai-progress-row"><div class="tai-progress"><span id="thesis-ai-progress-bar" style="width:<?php echo esc_attr((string)$progress); ?>%"></span></div><strong id="thesis-ai-progress-number"><?php echo esc_html((string)$progress); ?>%</strong></div>
                     <div class="tai-process-note"><span class="dashicons dashicons-lightbulb"></span><div><strong id="thesis-ai-build-stage"><?php echo esc_html(self::stage_label($stage)); ?></strong><p id="thesis-ai-build-detail"><?php echo esc_html($detail); ?></p></div></div>
                     <div id="thesis-ai-build-error" class="tai-inline-error" <?php echo empty($active_build['last_error']) ? 'hidden' : ''; ?>><?php echo esc_html((string)($active_build['last_error'] ?? '')); ?></div>
                     <div class="tai-run-meta">
-                        <span><small><?php echo esc_html__('Run ID', 'thesis-ai-bridge'); ?></small><strong><?php echo esc_html(self::short_id((string)($active_build['job_id'] ?? ($last_build['run_id'] ?? '—')))); ?></strong></span>
+                        <span><small><?php echo esc_html__('Запуск', 'thesis-ai-bridge'); ?></small><strong><?php echo esc_html(self::short_id((string)($active_build['job_id'] ?? ($last_build['run_id'] ?? '—')))); ?></strong></span>
                         <span><small><?php echo esc_html__('Токени', 'thesis-ai-bridge'); ?></small><strong id="thesis-ai-token-count"><?php echo esc_html(number_format_i18n((int)($last_build['usage']['total_tokens'] ?? 0))); ?></strong></span>
-                        <span><small><?php echo esc_html__('Repair loops', 'thesis-ai-bridge'); ?></small><strong><?php echo esc_html((string)($active_build['repair_attempts'] ?? ($last_build['repair_attempts'] ?? 0))); ?></strong></span>
+                        <span><small><?php echo esc_html__('Виправлень', 'thesis-ai-bridge'); ?></small><strong><?php echo esc_html((string)($active_build['repair_attempts'] ?? ($last_build['repair_attempts'] ?? 0))); ?></strong></span>
                     </div>
                 </section>
-            </div>
-
-            <div class="tai-info-grid">
+            <?php $block_process = (string)ob_get_clean(); ob_start(); ?>
                 <section class="tai-card tai-pages-card">
-                    <div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-media-document"></span><?php echo esc_html__('Що буде створено', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('План сторінок поточного або останнього build', 'thesis-ai-bridge'); ?></p></div></div>
+                    <div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-media-document"></span><?php echo esc_html__('Сторінки сайту', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('З’являться, щойно архітектор складе план', 'thesis-ai-bridge'); ?></p></div></div>
                     <ul id="thesis-ai-planned-pages" class="tai-page-list">
                         <?php if ($planned_pages) : ?>
                             <?php foreach ($planned_pages as $page) : ?><li><span class="tai-checkmark">✓</span><span><?php echo esc_html($page); ?></span></li><?php endforeach; ?>
                         <?php else : ?>
-                            <li class="tai-page-placeholder"><span class="dashicons dashicons-clock"></span><span><?php echo esc_html__('План сторінок з’явиться після етапу Архітектора.', 'thesis-ai-bridge'); ?></span></li>
+                            <li class="tai-page-placeholder"><span class="dashicons dashicons-clock"></span><span><?php echo esc_html__('План сторінок з’явиться за хвилину.', 'thesis-ai-bridge'); ?></span></li>
                         <?php endif; ?>
                     </ul>
                 </section>
-
+            <?php $block_pages = (string)ob_get_clean(); ob_start(); ?>
                 <section class="tai-card tai-agents-card">
-                    <div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-groups"></span><?php echo esc_html__('AI агенти', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('П’ять спеціалізованих ролей працюють над одним build', 'thesis-ai-bridge'); ?></p></div></div>
+                    <div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-groups"></span><?php echo esc_html__('AI агенти', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Кожен агент відповідає за свою частину роботи', 'thesis-ai-bridge'); ?></p></div></div>
                     <div class="tai-agents" id="thesis-ai-agents">
                         <?php self::agent_card('orchestrator', '🤖', __('Оркестратор', 'thesis-ai-bridge'), __('Планує процес і координує агентів', 'thesis-ai-bridge'), $stage); ?>
-                        <?php self::agent_card('architect', '◫', __('Архітектор', 'thesis-ai-bridge'), __('Сторінки, capabilities, plugins і data model', 'thesis-ai-bridge'), $stage); ?>
+                        <?php self::agent_card('architect', '◫', __('Архітектор', 'thesis-ai-bridge'), __('Сторінки, функції сайту і потрібні плагіни', 'thesis-ai-bridge'), $stage); ?>
                         <?php self::agent_card('design', '✦', __('Контент / SEO / UX', 'thesis-ai-bridge'), __('Створює структуру, тексти, дизайн і SEO', 'thesis-ai-bridge'), $stage); ?>
-                        <?php self::agent_card('builder', '⚙', __('WordPress агент', 'thesis-ai-bridge'), __('Виконує контрольовані WordPress abilities', 'thesis-ai-bridge'), $stage); ?>
-                        <?php self::agent_card('quality', '◆', __('QA / Безпека', 'thesis-ai-bridge'), __('Перевіряє результат і запускає repair', 'thesis-ai-bridge'), $stage); ?>
+                        <?php self::agent_card('builder', '⚙', __('WordPress агент', 'thesis-ai-bridge'), __('Збирає сторінки в Elementor безпечними діями', 'thesis-ai-bridge'), $stage); ?>
+                        <?php self::agent_card('quality', '◆', __('QA / Безпека', 'thesis-ai-bridge'), __('Перевіряє результат і виправляє помилки', 'thesis-ai-bridge'), $stage); ?>
                     </div>
                 </section>
-            </div>
-
-            <div class="tai-lower-grid">
+            <?php $block_agents = (string)ob_get_clean(); ob_start(); ?>
                 <section class="tai-card tai-activity-card">
-                    <div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-clock"></span><?php echo esc_html__('Останні дії', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Живий журнал подій build', 'thesis-ai-bridge'); ?></p></div></div>
+                    <div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-clock"></span><?php echo esc_html__('Останні дії', 'thesis-ai-bridge'); ?></h2><p><?php echo esc_html__('Що відбувається зараз', 'thesis-ai-bridge'); ?></p></div></div>
                     <div class="tai-events" id="thesis-ai-events"><?php self::render_events($events); ?></div>
                 </section>
+            <?php $block_activity = (string)ob_get_clean(); ob_start(); ?>
                 <section class="tai-card tai-result-card">
                     <?php self::render_result_summary($last_build); ?>
                 </section>
-            </div>
+            <?php $block_result = (string)ob_get_clean(); ?>
 
-            <?php self::render_history($history); ?>
-            <?php self::render_advanced($settings, $status); ?>
+            <?php // phpcs:disable WordPress.Security.EscapeOutput -- blocks above are escaped at render time.
+            if ($mode === 'onboard') : ?>
+                <?php self::render_onboarding($backend_url); ?>
+                <details class="tai-card tai-fold"><summary><span class="dashicons dashicons-visibility"></span><?php echo esc_html__('Спробувати локальне демо без підключення', 'thesis-ai-bridge'); ?></summary><div class="tai-fold-body"><?php echo $block_create; ?></div></details>
+            <?php elseif ($mode === 'running') : ?>
+                <div class="tai-running-grid"><?php echo $block_process; ?><div class="tai-stack"><?php echo $block_pages; ?><?php echo $block_activity; ?></div></div>
+                <details class="tai-card tai-fold"><summary><span class="dashicons dashicons-groups"></span><?php echo esc_html__('Як працюють п’ять AI-агентів', 'thesis-ai-bridge'); ?></summary><div class="tai-fold-body"><?php echo $block_agents; ?></div></details>
+            <?php elseif ($mode === 'ready') : ?>
+                <?php self::render_site_hero($last_build); ?>
+                <?php self::render_edit_card(true, (array)$active_build); ?>
+                <div class="tai-two"><?php echo $block_result; ?><?php Thesis_AI_Site_Chrome::render_admin_card(); ?></div>
+                <details class="tai-card tai-fold tai-rebuild"><summary><span class="dashicons dashicons-update"></span><?php echo esc_html__('Створити сайт заново з іншим описом', 'thesis-ai-bridge'); ?><small><?php echo esc_html__('Нова збірка замінить AI-чернетки; правку словами після неї скасувати не можна', 'thesis-ai-bridge'); ?></small></summary><div class="tai-fold-body"><?php echo $block_create; ?></div></details>
+            <?php else : ?>
+                <div class="tai-create-grid"><?php echo $block_create; ?><?php self::render_how_it_works(); ?></div>
+            <?php endif; ?>
+
+            <details class="tai-card tai-fold tai-tech"><summary><span class="dashicons dashicons-admin-tools"></span><?php echo esc_html__('Технічні деталі', 'thesis-ai-bridge'); ?><small><?php echo esc_html__('Агенти, журнал, історія запусків, діагностика', 'thesis-ai-bridge'); ?></small></summary><div class="tai-fold-body">
+                <?php if ($mode !== 'running') : ?><div class="tai-two"><?php echo $block_process; ?><?php echo $block_activity; ?></div><?php echo $block_agents; ?><?php endif; ?>
+                <?php if ($mode !== 'ready') : ?><?php echo $block_result; ?><?php endif; ?>
+                <?php if ($agent_mode !== '' || $model !== '') : ?><p class="tai-tech-line"><?php echo esc_html(sprintf(__('Режим агентів: %1$s · модель: %2$s', 'thesis-ai-bridge'), $agent_mode ?: '—', $model ?: '—')); ?></p><?php endif; ?>
+                <?php self::render_history($history); ?>
+                <?php self::render_advanced($settings, $status); ?>
+            </div></details>
+            <?php // phpcs:enable ?>
         </div>
         <?php
     }
 
+    /** v0.17: one journey for the owner instead of a developer dashboard. */
+    private static function render_journey(string $mode, array $last_build): void {
+        $published = !empty($last_build['published_at']);
+        $current = ['onboard' => 0, 'create' => 1, 'running' => 2, 'ready' => $published ? 4 : 3][$mode] ?? 0;
+        $steps = [__('Підключення', 'thesis-ai-bridge'), __('Опис сайту', 'thesis-ai-bridge'), __('AI створює', 'thesis-ai-bridge'),
+            __('Перевірка й публікація', 'thesis-ai-bridge'), __('Правки словами', 'thesis-ai-bridge')];
+        echo '<ol class="tai-journey" aria-label="' . esc_attr__('Етапи', 'thesis-ai-bridge') . '">';
+        foreach ($steps as $i => $label) {
+            $state = $i < $current ? 'done' : ($i === $current ? 'current' : 'next');
+            echo '<li class="is-' . esc_attr($state) . '"' . ($state === 'current' ? ' aria-current="step"' : '') . '><span>' . ($state === 'done' ? '✓' : esc_html((string)($i + 1))) . '</span>' . esc_html($label) . '</li>';
+        }
+        echo '</ol>';
+    }
+
+    private static function render_onboarding(string $backend_url): void {
+        echo '<section class="tai-card tai-onboard"><div class="tai-onboard-copy"><span class="tai-kicker">' . esc_html__('Крок 1 із 5', 'thesis-ai-bridge') . '</span>'
+            . '<h2>' . esc_html__('Підключіть AI-сервіс — і за 5–10 хвилин отримаєте готовий сайт', 'thesis-ai-bridge') . '</h2><ul class="tai-ticks">'
+            . '<li>' . esc_html__('Сторінки, тексти, дизайн і AI-зображення під ваш бізнес', 'thesis-ai-bridge') . '</li>'
+            . '<li>' . esc_html__('Звичайні сторінки Elementor — усе можна редагувати вручну', 'thesis-ai-bridge') . '</li>'
+            . '<li>' . esc_html__('Спершу чернетки: нічого не публікується без вашої згоди', 'thesis-ai-bridge') . '</li>'
+            . '<li>' . esc_html__('AI не вигадує цін, адрес, відгуків і фактів про бізнес', 'thesis-ai-bridge') . '</li></ul></div>'
+            . '<div class="tai-onboard-form"><h3>' . esc_html__('Адреса AI-сервісу', 'thesis-ai-bridge') . '</h3><p>' . esc_html__('Її дає адміністратор backend (Render). Ключі OpenAI на сайті не зберігаються.', 'thesis-ai-bridge') . '</p>';
+        self::render_connection_controls(false, $backend_url, []);
+        echo '</div></section>';
+    }
+
+    private static function render_how_it_works(): void {
+        $items = [
+            ['dashicons-format-chat', __('Ви описуєте', 'thesis-ai-bridge'), __('Бізнес, аудиторію, сторінки. Можна одним абзацом.', 'thesis-ai-bridge')],
+            ['dashicons-art', __('AI проєктує', 'thesis-ai-bridge'), __('Арт-директор обирає напрям, пише тексти, генерує зображення.', 'thesis-ai-bridge')],
+            ['dashicons-visibility', __('AI перевіряє', 'thesis-ai-bridge'), __('Рендерить сторінки, оцінює дизайн і сам виправляє слабкі місця.', 'thesis-ai-bridge')],
+            ['dashicons-edit-large', __('Ви доводите', 'thesis-ai-bridge'), __('Публікуєте, а дрібниці змінюєте словами або в Elementor.', 'thesis-ai-bridge')],
+        ];
+        echo '<aside class="tai-card tai-how"><h2>' . esc_html__('Як це працює', 'thesis-ai-bridge') . '</h2><ol>';
+        foreach ($items as [$icon, $title, $text]) {
+            echo '<li><span class="dashicons ' . esc_attr($icon) . '"></span><div><strong>' . esc_html($title) . '</strong><p>' . esc_html($text) . '</p></div></li>';
+        }
+        echo '</ol><p class="tai-how-note">' . esc_html__('Зазвичай 5–10 хвилин. Можна закрити вкладку — збірка продовжиться.', 'thesis-ai-bridge') . '</p></aside>';
+    }
+
+    private static function render_prompt_helpers(string $style): void {
+        $ideas = [
+            'Кав’ярня' => 'Сайт кав’ярні specialty-кави у Львові українською: Головна, Меню, Про нас, Контакти. Атмосфера тепла й затишна, акцент на зернах власного обсмаження та сніданках.',
+            'Стоматологія' => 'Сайт стоматологічної клініки українською: Головна, Послуги, Лікарі, Про клініку, Контакти з формою запису. Спокійний преміальний дизайн, довіра й турбота.',
+            'Магазин' => 'Інтернет-магазин подарункових наборів шоколадних цукерок ручної роботи українською: Головна, Магазин, Про нас, Контакти. Теплий преміальний дизайн.',
+            'Фотограф' => 'Портфоліо весільного фотографа українською: Головна з великими фото, Портфоліо, Послуги та пакети, Про мене, Контакти. Редакційний, повітряний дизайн.',
+            'Юрист' => 'Сайт адвокатського бюро українською: Головна, Практики, Команда, Про бюро, Контакти з формою консультації. Стриманий, солідний дизайн.',
+        ];
+        $moods = ['Теплий преміальний', 'Чистий мінімалізм', 'Сміливий і яскравий', 'Редакційний журнал', 'Темний розкішний', 'Природний, світлий'];
+        echo '<div class="tai-helpers"><div class="tai-helper-row"><span>' . esc_html__('Приклади:', 'thesis-ai-bridge') . '</span>';
+        foreach ($ideas as $label => $text) {
+            echo '<button type="button" class="tai-chip" data-prompt-example="' . esc_attr($text) . '">' . esc_html($label) . '</button>';
+        }
+        echo '</div><div class="tai-helper-row"><span>' . esc_html__('Настрій дизайну:', 'thesis-ai-bridge') . '</span>';
+        echo '<button type="button" class="tai-chip tai-mood' . ($style === '' ? ' is-on' : '') . '" data-mood="">' . esc_html__('AI обере сам', 'thesis-ai-bridge') . '</button>';
+        foreach ($moods as $mood) {
+            echo '<button type="button" class="tai-chip tai-mood' . ($style === $mood ? ' is-on' : '') . '" data-mood="' . esc_attr($mood) . '">' . esc_html($mood) . '</button>';
+        }
+        echo '</div></div>';
+    }
+
+    /** "Your site" — the first thing an owner sees after a build. */
+    private static function render_site_hero(array $build): void {
+        $passed = ($build['status'] ?? '') === 'passed';
+        $pages = array_values(array_filter((array)($build['pages'] ?? []), 'is_array'));
+        $published_count = count(array_filter($pages, static fn($p): bool => ($p['status'] ?? '') === 'publish'));
+        $all_published = $pages && $published_count === count($pages);
+        $review = (array)($build['visual_review'] ?? []);
+        $score = isset($review['score_after']) ? (float)$review['score_after'] : (isset($review['score_before']) ? (float)$review['score_before'] : null);
+        $title = $all_published ? __('Ваш сайт опубліковано', 'thesis-ai-bridge')
+            : ($passed ? __('Ваш сайт готовий — перегляньте чернетки', 'thesis-ai-bridge') : __('Сайт зібрано, але є зауваження', 'thesis-ai-bridge'));
+        $lead = $all_published ? __('Змінюйте його словами нижче або вручну в Elementor.', 'thesis-ai-bridge')
+            : __('Сторінки поки чернетки й не видимі відвідувачам. Перегляньте їх, а коли все влаштовує — опублікуйте.', 'thesis-ai-bridge');
+        echo '<section class="tai-card tai-site-hero ' . ($passed ? 'is-passed' : 'is-warning') . '"><div class="tai-site-hero-head"><div>';
+        echo '<span class="tai-kicker">' . esc_html($all_published ? __('Опубліковано', 'thesis-ai-bridge') : __('Чернетка', 'thesis-ai-bridge')) . '</span>';
+        $style_name = (string)(((array)($review['art_direction'] ?? []))['name'] ?? '');
+        echo '<h2>' . esc_html($title) . '</h2><p>' . esc_html($lead) . '</p>';
+        if ($style_name !== '') {
+            echo '<p class="tai-style-line"><span>' . esc_html__('Стиль сайту:', 'thesis-ai-bridge') . '</span> <strong>' . esc_html($style_name) . '</strong></p>';
+        }
+        if (class_exists('Thesis_AI_Storefront')) {
+            $leads = Thesis_AI_Storefront::lead_stats();
+            echo '<p class="tai-style-line"><span>' . esc_html__('Заявки з форми:', 'thesis-ai-bridge') . '</span> <a href="' . esc_url($leads['list_url']) . '"><strong>' . esc_html((string)$leads['total']) . '</strong></a></p>';
+            if ($leads['mail_failed_at'] !== '') {
+                echo '<p class="tai-mail-warning">' . esc_html__('Хостинг не зміг надіслати лист про заявку. Заявки не губляться — вони зберігаються тут, у «Заявках». Щоб отримувати їх на пошту, налаштуйте плагін WP Mail SMTP.', 'thesis-ai-bridge') . '</p>';
+            }
+        }
+        echo '</div><div class="tai-site-hero-stats">';
+        if ($score !== null) {
+            echo '<div class="tai-score"><strong>' . esc_html(number_format($score, 1)) . '</strong><small>' . esc_html__('оцінка дизайну /10', 'thesis-ai-bridge') . '</small></div>';
+        }
+        echo '<div><strong>' . esc_html((string)count($pages)) . '</strong><small>' . esc_html__('сторінок', 'thesis-ai-bridge') . '</small></div>';
+        if (!empty($build['duration_seconds'])) {
+            echo '<div><strong>' . esc_html(self::format_duration((int)$build['duration_seconds'])) . '</strong><small>' . esc_html__('на збірку', 'thesis-ai-bridge') . '</small></div>';
+        }
+        echo '</div></div><div class="tai-page-tiles">';
+        foreach ($pages as $page) {
+            $id = (int)($page['id'] ?? 0);
+            $is_live = ($page['status'] ?? '') === 'publish';
+            $view = (string)($page['url'] ?? '');
+            if ($view !== '' && !$is_live && $id > 0) {
+                $view = add_query_arg(['page_id' => $id, 'preview' => 'true'], home_url('/'));
+            }
+            $edit = (string)($page['edit_url'] ?? ($id > 0 ? (string)(get_edit_post_link($id) ?: '') : ''));
+            echo '<article class="tai-page-tile"><div class="tai-page-thumb" aria-hidden="true"><i></i><i></i><i></i></div><div class="tai-page-meta"><strong>'
+                . esc_html((string)($page['title'] ?? $page['slug'] ?? '')) . '</strong><span class="tai-chip-status ' . ($is_live ? 'is-live' : '') . '">'
+                . esc_html($is_live ? __('Опубліковано', 'thesis-ai-bridge') : __('Чернетка', 'thesis-ai-bridge')) . '</span></div><div class="tai-page-actions">';
+            if ($view !== '') { echo '<a class="button" href="' . esc_url($view) . '" target="_blank" rel="noopener">' . esc_html__('Переглянути', 'thesis-ai-bridge') . '</a>'; }
+            if ($edit !== '') { echo '<a class="button-link" href="' . esc_url($edit) . '">' . esc_html__('Elementor', 'thesis-ai-bridge') . ' →</a>'; }
+            echo '</div></article>';
+        }
+        echo '</div><div class="tai-site-hero-actions">';
+        if ($passed && empty($build['published_at']) && $pages && !$all_published) {
+            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" onsubmit="return confirm(\'' . esc_js(__('Опублікувати всі AI-сторінки? Вони стануть видимі відвідувачам.', 'thesis-ai-bridge')) . '\');"><input type="hidden" name="action" value="thesis_ai_publish_build">';
+            wp_nonce_field('thesis_ai_publish_build');
+            echo '<button class="button button-primary tai-primary"><span class="dashicons dashicons-megaphone"></span>' . esc_html__('Опублікувати сайт', 'thesis-ai-bridge') . '</button></form>';
+        }
+        echo '<a class="button tai-secondary" href="#thesis-ai-edits"><span class="dashicons dashicons-edit-large"></span>' . esc_html__('Змінити словами', 'thesis-ai-bridge') . '</a>';
+        echo '<p class="tai-check-hint">' . esc_html__('Перед публікацією перевірте на телефоні: реальні ціни, контакти, склад, фото товарів. AI не вигадує цих фактів — де їх немає, стоять нейтральні формулювання.', 'thesis-ai-bridge') . '</p>';
+        echo '</div></section>';
+    }
+
     private static function render_connection_controls(bool $connected, string $backend_url, array $connection): void {
         if ($connected) {
-            echo '<p><strong>' . esc_html__('Підключено', 'thesis-ai-bridge') . '</strong><br><code>' . esc_html((string)($connection['execution_mode'] ?? 'wordpress_pull')) . '</code></p>';
+            echo '<p><strong>' . esc_html__('Підключено', 'thesis-ai-bridge') . '</strong><br><small>' . esc_html((string)($connection['backend_url'] ?? '')) . '</small></p>';
             echo '<div class="tai-inline-actions">';
             echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"><input type="hidden" name="action" value="thesis_ai_check">';
             wp_nonce_field('thesis_ai_check');
@@ -487,8 +735,8 @@ final class Thesis_AI_Bridge_Admin {
         }
         echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '"><input type="hidden" name="action" value="thesis_ai_connect">';
         wp_nonce_field('thesis_ai_connect');
-        echo '<label><strong>' . esc_html__('Backend URL', 'thesis-ai-bridge') . '</strong><input type="url" name="backend_url" value="' . esc_attr($backend_url) . '" placeholder="https://...onrender.com" required></label>';
-        submit_button(__('Підключити', 'thesis-ai-bridge'), 'primary small', 'submit', false);
+        echo '<label><strong>' . esc_html__('Адреса AI-сервісу', 'thesis-ai-bridge') . '</strong><input type="url" name="backend_url" value="' . esc_attr($backend_url) . '" placeholder="https://...onrender.com" required></label>';
+        submit_button(__('Підключити', 'thesis-ai-bridge'), 'primary', 'submit', false);
         echo '</form>';
     }
 
@@ -528,9 +776,9 @@ final class Thesis_AI_Bridge_Admin {
     }
 
     private static function render_result_summary(array $build): void {
-        echo '<div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-yes-alt"></span>' . esc_html__('Останній результат', 'thesis-ai-bridge') . '</h2><p>' . esc_html__('Фактичний результат останнього завершеного build', 'thesis-ai-bridge') . '</p></div></div>';
+        echo '<div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-yes-alt"></span>' . esc_html__('Звіт про якість', 'thesis-ai-bridge') . '</h2><p>' . esc_html__('Що перевірили агенти після збірки', 'thesis-ai-bridge') . '</p></div></div>';
         if (!$build) {
-            echo '<div class="tai-empty">' . esc_html__('Завершених build ще немає.', 'thesis-ai-bridge') . '</div>';
+            echo '<div class="tai-empty">' . esc_html__('Ще не було жодної збірки.', 'thesis-ai-bridge') . '</div>';
             return;
         }
         $passed = (string)($build['status'] ?? '') === 'passed';
@@ -543,7 +791,7 @@ final class Thesis_AI_Bridge_Admin {
             echo '<div class="tai-preflight">' . esc_html__('Нові сторінки залишаються чернетками. Поки ви не перевірите й не опублікуєте їх, публічна головна сторінка може залишатися без змін.', 'thesis-ai-bridge') . '</div>';
         }
         $estimated_cost = (float)($usage['estimated_cost_usd'] ?? 0);
-        echo '<div class="tai-metrics"><div><strong>' . esc_html((string)count($pages)) . '</strong><small>' . esc_html__('Сторінки', 'thesis-ai-bridge') . '</small></div><div><strong>' . esc_html((string)count($plugins)) . '</strong><small>' . esc_html__('Plugins', 'thesis-ai-bridge') . '</small></div><div><strong>' . esc_html(number_format_i18n((int)($usage['total_tokens'] ?? 0))) . '</strong><small>' . esc_html__('Tokens', 'thesis-ai-bridge') . '</small></div><div><strong>$' . esc_html(number_format($estimated_cost, 3, '.', '')) . '</strong><small>' . esc_html__('API estimate', 'thesis-ai-bridge') . '</small></div></div>';
+        echo '<div class="tai-metrics"><div><strong>' . esc_html((string)count($pages)) . '</strong><small>' . esc_html__('Сторінки', 'thesis-ai-bridge') . '</small></div><div><strong>' . esc_html((string)count($plugins)) . '</strong><small>' . esc_html__('Плагіни', 'thesis-ai-bridge') . '</small></div><div><strong>' . esc_html(number_format_i18n((int)($usage['total_tokens'] ?? 0))) . '</strong><small>' . esc_html__('Токени', 'thesis-ai-bridge') . '</small></div><div><strong>$' . esc_html(number_format($estimated_cost, 3, '.', '')) . '</strong><small>' . esc_html__('Вартість API', 'thesis-ai-bridge') . '</small></div></div>';
         if ($pages) {
             echo '<div class="tai-mini-list">';
             foreach (array_slice($pages, 0, 6) as $page) {
@@ -555,14 +803,10 @@ final class Thesis_AI_Bridge_Admin {
             echo '</div>';
         }
         if ($passed && $pages) {
-            echo '<div class="tai-review-next"><strong>Перед публікацією перевірте</strong><ul><li>Сторінки у редакторі Elementor і на телефоні: заголовки, відступи, посилання</li><li>Реальні зображення, ціни, характеристики, алергени та контакти</li><li>WooCommerce: каталог, кошик, доставка й оплата — якщо потрібні</li></ul><small>Успішний backend QA не означає, що фактичний дизайн пройшов Playwright або отримав незалежну оцінку.</small></div>';
+            echo '<div class="tai-review-next"><strong>Перед публікацією перевірте</strong><ul><li>Сторінки у редакторі Elementor і на телефоні: заголовки, відступи, посилання</li><li>Реальні зображення, ціни, характеристики, алергени та контакти</li><li>WooCommerce: каталог, кошик, доставка й оплата — якщо потрібні</li></ul><small>Автоматична перевірка не замінює вашого погляду: відкрийте сторінки на телефоні перед публікацією.</small></div>';
         }
-        if ($passed && empty($build['published_at']) && $pages) {
-            echo '<form method="post" action="' . esc_url(admin_url('admin-post.php')) . '" class="tai-publish-form" onsubmit="return confirm(\'' . esc_js(__('Опублікувати всі AI-generated draft-сторінки?', 'thesis-ai-bridge')) . '\');"><input type="hidden" name="action" value="thesis_ai_publish_build">';
-            wp_nonce_field('thesis_ai_publish_build');
-            submit_button(__('Перевірив — опублікувати сторінки', 'thesis-ai-bridge'), 'primary', 'submit', false);
-            echo '</form>';
-        }
+        // v0.17: publishing lives in the "Ваш сайт" hero card.
+        self::render_visual_review((array)($build['visual_review'] ?? []));
         $brief = (array)($build['project_brief'] ?? []);
         $architecture = (array)($build['architecture'] ?? []);
         $capabilities = (array)($build['capability_resolutions'] ?? []);
@@ -599,13 +843,59 @@ final class Thesis_AI_Bridge_Admin {
         }
     }
 
+    /** v0.15: what the AI art director saw and changed (data only, escaped). */
+    private static function render_visual_review(array $review): void {
+        if (!$review) { return; }
+        $status = (string)($review['status'] ?? '');
+        echo '<div class="tai-visual-review"><strong>Перевірка дизайну по скриншотах</strong>';
+        if ($status !== 'done') {
+            $reason = (string)($review['reason'] ?? '');
+            echo '<p>' . esc_html($status === 'skipped' ? 'Вимкнено.' : 'Не виконано: ' . $reason) . '</p></div>';
+            return;
+        }
+        $who = ($review['reviewer'] ?? '') === 'ai' ? 'AI-арт-директор' : 'автоматичні вимірювання';
+        $before = isset($review['score_before']) ? (float)$review['score_before'] : null;
+        $after = isset($review['score_after']) ? (float)$review['score_after'] : null;
+        if ($before !== null) {
+            echo '<p>Оцінка (' . esc_html($who) . '): <b>' . esc_html(number_format($before, 1)) . '</b>'
+                . ($after !== null && abs($after - $before) > 0.05 ? ' → <b>' . esc_html(number_format($after, 1)) . '</b>' : '') . ' / 10</p>';
+        }
+        if (!empty($review['summary_after'])) { echo '<p>' . esc_html((string)$review['summary_after']) . '</p>'; }
+        $labels = ['set_tone' => 'фон секції', 'set_presentation' => 'вигляд карток', 'set_emphasis' => 'розмір заголовка',
+            'set_spacing' => 'відступи', 'set_alignment' => 'вирівнювання', 'set_columns' => 'кількість колонок',
+            'set_hero_scene' => 'композиція Hero', 'shorten_heading' => 'коротший заголовок', 'shorten_body' => 'коротший текст'];
+        $fixes = [];
+        foreach ((array)($review['rounds'] ?? []) as $round) {
+            if (!is_array($round) || empty($round['kept'])) { continue; }
+            foreach ((array)($round['applied'] ?? []) as $op) {
+                if (!is_array($op)) { continue; }
+                $fixes[] = 'секція ' . ((int)($op['section_index'] ?? 0) + 1) . ': ' . ($labels[(string)($op['op'] ?? '')] ?? 'зміна');
+            }
+        }
+        if ($fixes) {
+            echo '<p>Виправлено автоматично:</p><ul>';
+            foreach (array_slice($fixes, 0, 8) as $fix) { echo '<li>' . esc_html($fix) . '</li>'; }
+            echo '</ul>';
+        }
+        $issues = array_filter((array)($review['issues_after'] ?? []), 'is_array');
+        if ($issues) {
+            echo '<details><summary>Зауваження, які варто перевірити вручну (' . esc_html((string)count($issues)) . ')</summary><ul>';
+            foreach (array_slice($issues, 0, 10) as $issue) {
+                $where = (int)($issue['section_index'] ?? -1) >= 0 ? 'секція ' . ((int)$issue['section_index'] + 1) . ': ' : '';
+                echo '<li>' . esc_html($where . (string)($issue['problem'] ?? '')) . '</li>';
+            }
+            echo '</ul></details>';
+        }
+        echo '<small>Оцінка зроблена по синтетичному рендеру сторінки до завантаження у WordPress; фото — заглушки.</small></div>';
+    }
+
     private static function render_history(array $history): void {
-        echo '<section class="tai-card tai-history"><div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-backup"></span>' . esc_html__('Останні запуски', 'thesis-ai-bridge') . '</h2><p>' . esc_html__('Історія зберігається локально у WordPress', 'thesis-ai-bridge') . '</p></div></div>';
+        echo '<section class="tai-card tai-history"><div class="tai-card-head compact"><div><h2><span class="dashicons dashicons-backup"></span>' . esc_html__('Історія запусків', 'thesis-ai-bridge') . '</h2><p>' . esc_html__('Історія зберігається локально у WordPress', 'thesis-ai-bridge') . '</p></div></div>';
         if (!$history) {
             echo '<div class="tai-empty">' . esc_html__('Історія порожня.', 'thesis-ai-bridge') . '</div></section>';
             return;
         }
-        echo '<div class="tai-table-wrap"><table><thead><tr><th>' . esc_html__('Дата', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Запит', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Статус', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Сторінки', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Plugins', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Тривалість', 'thesis-ai-bridge') . '</th></tr></thead><tbody>';
+        echo '<div class="tai-table-wrap"><table><thead><tr><th>' . esc_html__('Дата', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Запит', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Статус', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Сторінки', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Плагіни', 'thesis-ai-bridge') . '</th><th>' . esc_html__('Тривалість', 'thesis-ai-bridge') . '</th></tr></thead><tbody>';
         foreach (array_slice($history, 0, 8) as $item) {
             if (!is_array($item)) { continue; }
             $prompt = trim((string)($item['prompt'] ?? ''));
@@ -683,6 +973,9 @@ final class Thesis_AI_Bridge_Admin {
             'verification' => __('Перевіряємо результат', 'thesis-ai-bridge'),
             'quality' => __('QA та безпека', 'thesis-ai-bridge'),
             'repair' => __('Автоматичне виправлення', 'thesis-ai-bridge'),
+            'edit_interpret' => __('Розбираємо правку', 'thesis-ai-bridge'),
+            'edit_apply' => __('Застосовуємо правку', 'thesis-ai-bridge'),
+            'edit_visual_check' => __('Перевіряємо рендер', 'thesis-ai-bridge'),
             'completed' => __('Готово', 'thesis-ai-bridge'),
             'idle' => __('Готово до запуску', 'thesis-ai-bridge'),
         ];
@@ -717,6 +1010,8 @@ final class Thesis_AI_Bridge_Admin {
                 'build' => __('Build запущено. Стан зберігається у WordPress.', 'thesis-ai-bridge'),
                 'demo' => __('Локальне демо завершено.', 'thesis-ai-bridge'),
                 'publish' => __('AI-generated сторінки опубліковано після підтвердження.', 'thesis-ai-bridge'),
+                'edit' => __('Правку прийнято. AI змінює сайт — прогрес видно нижче.', 'thesis-ai-bridge'),
+                'undo_edit' => is_array($result) && !empty($result['message']) ? (string)$result['message'] : __('Правку скасовано.', 'thesis-ai-bridge'),
             ];
             $args['thesis_ai_message'] = $messages[$action] ?? __('Готово.', 'thesis-ai-bridge');
         }

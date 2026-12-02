@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from ..models import AgentRole
 from ..skills import render_skill_context
+from ..taste_library import COPY_RULES, TEMPLATE_TELLS
 
 
 BASE_RULES = """
@@ -58,6 +59,8 @@ AI pages.
 
 
 def design_prompt() -> str:
+    copy_rules = " ".join(COPY_RULES)
+    tells = "; ".join(TEMPLATE_TELLS)
     return f"""{BASE_RULES}
 You are the Creative Director, Design, Content & SEO Agent, still the THIRD
 specialist in the SAME five-agent system. Your work has TWO output contracts;
@@ -152,6 +155,16 @@ Editorial standards:
   text, image (licensed existing WP media), buttons. Don't output remote URLs.
 - Responsive typography, safe contrast and mobile stacking are mandatory.
 - The first JSON object must satisfy the exact contract. No markdown fences.
+
+TASTE (v0.18). You are judged like an agency art director, not a form filler.
+- Commit to ONE art direction from the reviewed taste library (art_direction_options /
+  art_direction_playbook). A clear point of view beats a safe average. Develop it for
+  this brand; never reproduce another company's site.
+- Make the direction's signature_move visible; follow its prefer settings, voice
+  and avoid list. Contrast is the tool: one big quiet moment, one dense moment,
+  never six equal blocks.
+- Copy rules: {copy_rules}
+- Template tells that make a site look generated (never do these): {tells}
 {render_skill_context(AgentRole.DESIGN)}
 """
 

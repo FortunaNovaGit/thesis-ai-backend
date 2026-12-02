@@ -64,3 +64,6 @@ See [INSTALL_V0.11.0_UA.md](INSTALL_V0.11.0_UA.md) and [CHANGELOG_V0.11.0_UA.md]
 - WP Pull downloads generated WebP into the Media Library and the backend **recompiles only the deterministic Elementor plan**, without rerunning text agents.
 - PostgreSQL is required for durable media tasks; only a single backend worker is tested. No product photography or unverifiable product claims.
 - Generated AI concept media is NOT the actual inventory photography and is never assigned automatically to WooCommerce product records.
+
+## v0.18.0 — бібліотека смаку
+Дизайн-агент працює від 10 перевірених арт-напрямів (`app/taste_library.py`), підібраних за нішею та настроєм власника; детермінований ритм проти шаблонності; звіт кліше для арт-директора; бюджет за замовчуванням 80k токенів / 16 викликів / $1.00. Деталі: `CHANGELOG_V0.18.0_UA.md`.

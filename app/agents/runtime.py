@@ -7,6 +7,7 @@ from typing import Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
+from ..site_chrome import plan_site_chrome, bridge_supports_chrome
 from ..budget import BudgetLimits, BudgetTracker
 from ..capabilities import canonicalize_capability, plugin_plan_from_resolutions, resolve_capabilities
 from ..component_library import compile_elementor_page, compile_gutenberg_page
@@ -60,7 +61,7 @@ class AgentRuntime(ABC):
     async def architect(self, brief: ProjectBrief, site_summary: dict[str, Any]) -> ArchitectureBundle: ...
 
     @abstractmethod
-    async def design(self, brief: ProjectBrief, architecture: ArchitectureBundle) -> ExperienceSpec: ...
+    async def design(self, brief: ProjectBrief, architecture: ArchitectureBundle, request_text: str = "") -> ExperienceSpec: ...
 
     @abstractmethod
     async def build(self, implementation_manifest: dict[str, Any]) -> BuildPlan: ...
@@ -146,7 +147,7 @@ def compact_site_summary(snapshot: SiteSnapshot) -> dict[str, Any]:
     }
 
 
-def _normalize_architecture(brief: ProjectBrief, architecture: ArchitectureBundle) -> ArchitectureBundle:
+def _normalize_architecture(brief: ProjectBrief, architecture: ArchitectureBundle, *, forms_possible: bool = False) -> ArchitectureBundle:
     seen: set[str] = set()
     pages: list[PageIntent] = []
     for page in architecture.pages:
@@ -178,7 +179,9 @@ def _normalize_architecture(brief: ProjectBrief, architecture: ArchitectureBundl
             goals.insert(max(1, len(goals) - (1 if "cta" in goals else 0)), "products")
         if slug != "contact" and "cta" not in goals:
             goals.append("cta")
-        if slug == "contact" and any(x in {"forms", "booking"} or "форм" in x.lower() or "запис" in x.lower() for x in brief.requirements):
+        # v0.18.1: a contacts page without a working form was the most common
+        # owner complaint. Add one whenever a form plugin is active or installable.
+        if slug == "contact" and (forms_possible or any(x in {"forms", "booking"} or "форм" in x.lower() or "запис" in x.lower() for x in brief.requirements)):
             if "booking" not in goals:
                 goals.append("booking")
         pages.append(page.model_copy(update={"slug": slug, "section_goals": goals}))
@@ -665,6 +668,53 @@ def safe_demo_products(user_request: str, *, max_products: int = 4) -> list[str]
     return explicitly_named_demo_products(user_request, max_products=max_products)
 
 
+async def call_design(agents: "AgentRuntime", brief: ProjectBrief, architecture: ArchitectureBundle,
+                      request_text: str) -> ExperienceSpec:
+    """Pass the owner's raw words (mood chips) to runtimes that accept them; older fakes keep working."""
+    import inspect
+    if "request_text" in inspect.signature(agents.design).parameters:
+        return await agents.design(brief, architecture, request_text=request_text)
+    return await agents.design(brief, architecture)
+
+
+def _taste_text(brief: ProjectBrief, request_text: str = "") -> str:
+    """Owner words that select an art direction: the raw request first (mood chips), then the brief."""
+    return " ".join([request_text or "", brief.site_type, brief.primary_goal, brief.tone,
+                     *brief.constraints, *brief.requirements][:40])
+
+
+def _shop_parts(exp: PageExperienceSpec, layout: PageLayoutSpec | None):
+    """Split the AI Shop page around WooCommerce's own product grid.
+
+    The AI 'products' section is replaced by the real archive; sections before
+    it form the intro (with the page H1), sections after it the closing part.
+    Without a products section the hero is the intro and the rest closes.
+    """
+    specs = list(exp.section_specs)
+    if not specs:
+        return []
+    cut = next((i for i, s in enumerate(specs) if s.section_type == "products"), None)
+    top_idx = list(range(cut)) if cut is not None and cut > 0 else [0]
+    after = (cut + 1) if cut is not None else 1
+    bottom_idx = list(range(after, len(specs)))
+
+    def part(indices: list[int]):
+        sections = [specs[i] for i in indices]
+        part_layout = None
+        if layout is not None:
+            by = {s.section_index: s for s in layout.sections}
+            part_layout = layout.model_copy(update={"sections": [
+                by[i].model_copy(update={"section_index": n}) for n, i in enumerate(indices) if i in by]})
+        return exp.model_copy(update={"section_specs": sections, "sections": [s.section_type for s in sections]}), part_layout
+
+    out = []
+    for name, indices, first_hero in (("shop-top", top_idx, True), ("shop-bottom", bottom_idx, False)):
+        if indices:
+            part_exp, part_layout = part(indices)
+            out.append((name, part_exp, part_layout, first_hero))
+    return out
+
+
 def site_design_profile(user_request: str, base: DesignSystem) -> DesignSystem:
     """Optional brand-safe visual preset, without imposing fabricated business facts."""
     text = (user_request or "").casefold()
@@ -688,7 +738,7 @@ def compile_build_plan(
     actions: list[BuildAction] = []
     # A real Creative Director palette must never be overwritten by the old
     # industry preset (which made every chocolate site look identical).
-    design = (experience_spec.design_system if experience_spec.generative_design
+    design = (experience_spec.design_system if (experience_spec.generative_design or experience_spec.design_locked)
               else site_design_profile(user_request, experience_spec.design_system))
     active_theme = str(snapshot.structure.get("active_theme_slug", snapshot.site_info.get("theme_slug", "")))
     if renderer in {"elementor", "auto"} and active_theme != app_spec.theme_slug:
@@ -778,6 +828,22 @@ def compile_build_plan(
         # Elementor draft: that would collide with WC_Install::create_pages().
         # The product archive is styled by the Bridge storefront stylesheet.
         if ecommerce_requested and page.slug == "shop":
+            # v0.18.1: the AI's Shop design is not thrown away any more. It
+            # becomes two editable Elementor templates shown above/below the
+            # real WooCommerce products (Bridge contract `shop_parts`).
+            if renderer in {"elementor", "auto"} and (snapshot.bridge_contract or {}).get("shop_parts"):
+                for part, part_exp, part_layout, first_hero in _shop_parts(exp, creative_layouts.get(page.slug)):
+                    elements = compile_elementor_page(part_exp, design, snapshot.media, layout=part_layout,
+                                                      live_catalog=bool(snapshot.commerce.get("published_products", 0)),
+                                                      product_names=safe_demo_products(user_request),
+                                                      forms_ready=cf7_planned_or_active, first_is_hero=first_hero)
+                    if elements:
+                        actions.append(BuildAction(
+                            ability="thesis-ai-bridge/elementor-ensure-shop-part",
+                            parameters={"title": f"{page.name} — {'вступ' if part == 'shop-top' else 'після товарів'}",
+                                        "slug": part, "elements": elements, "settings": {}},
+                            rationale="Design the WooCommerce Shop archive without overwriting the Shop page",
+                        ))
             continue
         if renderer in {"elementor", "auto"}:
             actions.append(BuildAction(
@@ -785,7 +851,7 @@ def compile_build_plan(
                 parameters={
                     "title": page.name,
                     "slug": page.slug,
-                    "elements": compile_elementor_page(exp, design, snapshot.media, layout=creative_layouts.get(page.slug), live_catalog=bool(snapshot.commerce.get("published_products", 0)), product_names=safe_demo_products(user_request)),
+                    "elements": compile_elementor_page(exp, design, snapshot.media, layout=creative_layouts.get(page.slug), live_catalog=bool(snapshot.commerce.get("published_products", 0)), product_names=safe_demo_products(user_request), forms_ready=cf7_planned_or_active),
                     "settings": {"hide_title": "yes", "page_layout": "elementor_full_width"},
                 },
                 rationale=f"Render {page.name} from the shared component library",
@@ -816,6 +882,12 @@ def compile_build_plan(
                 "body_font": design.body_font,
                 "container_width": design.container_width,
                 "radius": design.radius,
+                # v0.14: designed header/footer, only for Bridges that render it
+                # (an older Bridge would reject the unknown parameter).
+                **({"chrome": {**plan_site_chrome(app_spec, experience_spec.pages, design, creative_layouts),
+                               **{k: v for k, v in experience_spec.chrome_overrides.items()
+                                  if k in {"header_style", "footer_style"}}}}
+                   if bridge_supports_chrome(snapshot.bridge_contract) else {}),
             },
             rationale="Apply the shared DesignSystem consistently to the WordPress front end",
         ),
@@ -936,7 +1008,7 @@ class MockAgentRuntime(AgentRuntime):
             performance_requirements=["avoid unnecessary plugins", "responsive component library"],
         )
 
-    async def design(self, brief: ProjectBrief, architecture: ArchitectureBundle) -> ExperienceSpec:
+    async def design(self, brief: ProjectBrief, architecture: ArchitectureBundle, request_text: str = "") -> ExperienceSpec:
         matrix = {m.page_slug: m for m in architecture.content_matrix}
         pages: list[PageExperienceSpec] = []
         for page in architecture.pages:
@@ -975,6 +1047,15 @@ class MockAgentRuntime(AgentRuntime):
             ))
         # Offline-only creative fixture: concept alternatives are explicit for
         # tests. Real novelty is produced by the Design LLM, not these labels.
+        from .. import taste_library
+        direction = taste_library.resolve(None, _taste_text(brief, request_text))
+        taste = taste_library.ART_DIRECTIONS[direction]
+        # Band rhythm from the direction (hero keeps its own tone, the last section closes dark).
+        for pg in pages:
+            n = len(pg.section_specs)
+            pg.section_specs = [sec if i == 0 else sec.model_copy(update={
+                "style_variant": ("dark" if i == n - 1 and n > 2 else taste.tones[(i - 1) % len(taste.tones)])})
+                for i, sec in enumerate(pg.section_specs)]
         mock_layouts = [PageLayoutSpec(page_slug=p.page_slug, sections=[
             SectionLayoutSpec(section_index=i,
                               composition=("split" if i == 0 else ("offset" if i % 3 == 1 else "stacked")),
@@ -982,11 +1063,16 @@ class MockAgentRuntime(AgentRuntime):
                               text_width_pct=50 if i == 0 else 60,
                               card_columns=2 if i % 2 else 3,
                               art_ratio="landscape" if i % 2 else "portrait",
-                              motif="lines" if i % 2 else "halo")
+                              motif=taste.motifs[i % len(taste.motifs)],
+                              card_presentation=taste.presentations[i % len(taste.presentations)],
+                              heading_emphasis=taste.emphasis,
+                              vertical_space=taste.spacing,
+                              hero_scene=("typographic" if i == 0 else "auto"))
             for i, _ in enumerate(p.section_specs)]) for p in pages]
-        return ExperienceSpec(
-            design_direction="Modern clinical: spacious, trustworthy, minimal, conversion-oriented",
-            design_system=DesignSystem(primary="#174E72", accent="#3AA6C9", background="#FFFFFF", surface="#F4F8FB", text="#102235", muted="#5A6B7C", radius=18),
+        experience = ExperienceSpec(
+            design_direction=taste_library.ART_DIRECTIONS[direction].essence,
+            design_system=taste_library.design_system_for(direction, DesignSystem()),
+            art_direction=direction,
             component_rules=["Native editable containers", "Safe bounded creative geometry", "One CTA hierarchy"],
             pages=pages,
             generative_design=GenerativeDesignSpec(
@@ -998,6 +1084,7 @@ class MockAgentRuntime(AgentRuntime):
                 page_layouts=mock_layouts,
             ),
         )
+        return taste_library.apply_rhythm(experience, direction)[0]
 
     async def build(self, implementation_manifest: dict[str, Any]) -> BuildPlan:
         return BuildPlan(actions=[])
@@ -1164,7 +1251,7 @@ class OpenAIAgentRuntime(AgentRuntime):
     async def architect(self, brief: ProjectBrief, site_summary: dict[str, Any]) -> ArchitectureBundle:
         return await self._run_typed("architect", {"project_brief": brief.model_dump(mode="json"), "site_preflight": site_summary}, ArchitectureBundle)
 
-    async def design(self, brief: ProjectBrief, architecture: ArchitectureBundle) -> ExperienceSpec:
+    async def design(self, brief: ProjectBrief, architecture: ArchitectureBundle, request_text: str = "") -> ExperienceSpec:
         """One Creative Director, two bounded tasks: direction then each page.
 
         A single oversized ExperienceSpec was repeatedly emitted with missing
@@ -1179,8 +1266,12 @@ class OpenAIAgentRuntime(AgentRuntime):
                 f"for {len(architecture.pages)} pages, but only {remaining} remain. "
                 "Increase MAX_LLM_CALLS or request fewer pages. No WordPress changes were made."
             )
+        from .. import taste_library
+        taste_text = _taste_text(brief, request_text)
+        options = taste_library.suggest_directions(taste_text)
         foundation = await self._run_typed("design", {
             "task": "creative_foundation_only",
+            "art_direction_options": [taste_library.option_card(x) for x in options],
             "project_brief": brief.model_dump(mode="json"),
             "site_title": architecture.site_title,
             "page_map": [{"slug": p.slug, "purpose": p.purpose, "section_goals": p.section_goals} for p in architecture.pages],
@@ -1190,8 +1281,13 @@ class OpenAIAgentRuntime(AgentRuntime):
                 "Do not write pages or sections in this step.",
                 "Use a cohesive accessible design system; colors must be #RRGGBB.",
                 "The creative_seed is private and only directs variety.",
+                "Set art_direction to the id of ONE art_direction_options entry (first ones fit the owner best). "
+                "Start design_system from its fonts and palette, then tune it to this brand; candidates are "
+                "your own developments of that direction, not copies of it.",
             ],
         }, CreativeFoundation)
+        direction = taste_library.resolve(foundation.art_direction, taste_text)
+        direction_playbook = taste_library.playbook(direction)
         produced: list[CreativePage] = []
         used_headings: list[str] = []
         for intent in architecture.pages:
@@ -1208,6 +1304,7 @@ class OpenAIAgentRuntime(AgentRuntime):
                 "selected_direction": next(c.model_dump(mode="json") for c in foundation.candidates
                                            if c.id == foundation.selected_direction_id),
                 "design_system": foundation.design_system.model_dump(mode="json"),
+                "art_direction_playbook": direction_playbook,
                 "site_page_urls": ["/" if p.slug == "home" else f"/{p.slug}/" for p in architecture.pages],
                 "headlines_already_used": used_headings[-24:],
                 "rules": [
@@ -1217,6 +1314,8 @@ class OpenAIAgentRuntime(AgentRuntime):
                     "Avoid generic repeated sales language and repeated headings.",
                     "Use CTA URLs only for existing pages or safe #anchors, never fabricated URLs.",
                     "Produce distinctly tailored content and visual rhythm; all output remains editable in Elementor.",
+                    "Deliver the playbook's signature_move at least once on this page (always on Home); follow its "
+                    "prefer/voice and never use its avoid list.",
                     "Never claim unverified people, awards, ingredients, prices, ratings, addresses, or reviews.",
                 ],
             }, CreativePage)
@@ -1240,6 +1339,7 @@ class OpenAIAgentRuntime(AgentRuntime):
                     "verified_facts": brief.known_facts,
                     "missing_facts": brief.missing_facts,
                     "design_system": foundation.design_system.model_dump(mode="json"),
+                    "art_direction_playbook": direction_playbook,
                     "previous_headlines": used_headings[-40:],
                     "rejected_page": page.model_dump(mode="json"),
                     "editorial_failures": conflicts[:8],
@@ -1250,7 +1350,8 @@ class OpenAIAgentRuntime(AgentRuntime):
                     raise RuntimeError(f"Creative Director did not resolve cross-page duplication on {intent.slug}: " + "; ".join(remaining[:4]))
             produced.append(page)
             used_headings.extend(section.headline for section in page.sections)
-        return compose_experience(architecture, foundation, produced)
+        experience = compose_experience(architecture, foundation, produced).model_copy(update={"art_direction": direction})
+        return taste_library.apply_rhythm(experience, direction)[0]
 
     async def build(self, implementation_manifest: dict[str, Any]) -> BuildPlan:
         return await self._run_typed("builder", implementation_manifest, BuildPlan)
@@ -1278,7 +1379,7 @@ def make_agent_runtime(
             "quality": model,
             "repair": model,
         }
-        limits = budget_limits or BudgetLimits(max_cost_usd=0.50, max_total_tokens=30_000, max_llm_calls=10)
+        limits = budget_limits or BudgetLimits(max_cost_usd=1.00, max_total_tokens=80_000, max_llm_calls=16)
         return OpenAIAgentRuntime(router, limits)
     return MockAgentRuntime()
 

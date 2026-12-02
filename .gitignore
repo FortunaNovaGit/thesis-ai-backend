@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.env
+*.pyc
+.DS_Store
+runs/
+
+# Never commit per-instance signing keys, DB files, secrets, or build artifacts.
+/data/*
+!/data/.gitkeep
+.env
+*.sqlite
+*.sqlite3
+__pycache__/
+.pytest_cache/

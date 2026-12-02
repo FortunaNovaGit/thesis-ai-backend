@@ -339,3 +339,73 @@ body.thesis-ai-generated .elementor .thesis-ai-section.tai-rich.tai-has-bg-media
 }
 /* Narrow FAQ column: long Ukrainian words must not break mid-word. */
 body.thesis-ai-generated .elementor .tai-rich .tai-faq-intro .tai-h2 .elementor-heading-title{font-size:clamp(1.9rem,1.1rem + 1.7vw,2.7rem)!important}
+
+/* ---------- v0.17 polish: depth, motion, honest product cards ----------
+   Static reviewed CSS. Motion is progressive enhancement only: content is
+   never hidden when scroll-driven animations are unsupported or the visitor
+   prefers reduced motion. */
+
+/* Product cards without a photo: an editorial numeral, not a fake picture. */
+body.thesis-ai-generated .elementor .tai-rich .tai-card-grid{counter-reset:tai-prod}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card-text-only{counter-increment:tai-prod}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card-text-only::before{
+  content:counter(tai-prod,decimal-leading-zero);inset:auto auto auto auto;top:clamp(10px,2vw,22px);right:clamp(14px,2vw,26px);
+  height:auto;width:auto;background:none;-webkit-mask:none;mask:none;filter:none;
+  font-family:var(--tai-heading-font,inherit);font-size:clamp(5rem,3rem + 6vw,9rem);line-height:.8;font-weight:500;letter-spacing:-.05em;
+  color:transparent;-webkit-text-stroke:1.6px color-mix(in srgb,var(--r-accent) 92%,var(--r-ink));opacity:.85}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card-text-only .tai-product-index{display:none}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card-text-only::after{
+  content:"";position:absolute;inset:0;z-index:0;pointer-events:none;
+  background:radial-gradient(120% 90% at 100% 0%,var(--r-glow),transparent 55%)}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card-text-only:nth-child(2n)::before{background:none;filter:none}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card .tai-product-title .elementor-heading-title::after{
+  content:" →";color:var(--r-accent);display:inline-block;transition:transform .35s var(--r-ease)}
+body.thesis-ai-generated .elementor .tai-rich .tai-product-card:hover .tai-product-title .elementor-heading-title::after{transform:translateX(6px)}
+
+/* Photos: a slow, subtle zoom on hover inside their frame. */
+body.thesis-ai-generated .elementor .tai-rich :is(.tai-product-art-photo,.tai-split-media,.tai-card) .elementor-widget-image{overflow:hidden;border-radius:inherit}
+body.thesis-ai-generated .elementor .tai-rich :is(.tai-product-card,.tai-card):hover .elementor-widget-image img{transform:scale(1.035)}
+body.thesis-ai-generated .elementor .tai-rich .elementor-widget-image img{transition:transform 1.2s var(--r-ease)}
+
+/* Cards lift a little and gain a border tint on hover (pointer devices only). */
+@media (hover:hover){
+  body.thesis-ai-generated .elementor .tai-rich .tai-card-grid>.e-con.tai-card{transition:transform .45s var(--r-ease),box-shadow .45s var(--r-ease),border-color .45s var(--r-ease)}
+  body.thesis-ai-generated .elementor .tai-rich .tai-card-grid:not(.tai-cards-list,.tai-cards-timeline)>.e-con.tai-card:hover{
+    transform:translateY(-4px);box-shadow:var(--r-shadow);border-color:color-mix(in srgb,var(--r-accent) 40%,var(--r-line))!important}
+}
+
+/* Dark and accent bands: a fine film grain and a soft light source = depth. */
+body.thesis-ai-generated .elementor .thesis-ai-section.tai-rich:is(.tai-tone-dark,.tai-tone-accent)::after{
+  content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;opacity:.22;mix-blend-mode:overlay;
+  background:
+    radial-gradient(60% 80% at 85% 0%,color-mix(in srgb,var(--r-accent) 38%,transparent),transparent 70%),
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='160' height='160' filter='url(%23n)' opacity='.55'/></svg>")}
+
+/* Text links inside copy: an underline that draws in. */
+body.thesis-ai-generated .elementor .tai-rich .elementor-widget-text-editor a{
+  color:inherit;text-decoration:none;background:linear-gradient(currentColor,currentColor) 0 100%/100% 1px no-repeat;transition:background-size .35s var(--r-ease)}
+body.thesis-ai-generated .elementor .tai-rich .elementor-widget-text-editor a:hover{background-size:0 1px;background-position:100% 100%}
+
+/* Keyboard focus is always visible. */
+body.thesis-ai-generated .elementor .tai-rich a:focus-visible,
+body.thesis-ai-generated .elementor .tai-rich button:focus-visible{outline:2px solid var(--r-accent);outline-offset:3px;border-radius:6px}
+
+/* Headings never orphan a single word; body copy keeps a comfortable measure. */
+body.thesis-ai-generated .elementor .tai-rich :is(h1,h2,h3).elementor-heading-title{text-wrap:balance}
+body.thesis-ai-generated .elementor .tai-rich .elementor-widget-text-editor p{text-wrap:pretty}
+
+/* Scroll reveal: only where supported and wanted; never hides content otherwise. */
+@media (prefers-reduced-motion:no-preference){
+  @supports (animation-timeline:view()){
+    body.thesis-ai-generated .elementor .tai-rich:not(.tai-kind-hero) :is(.tai-h2,.tai-eyebrow,.tai-lead),
+    body.thesis-ai-generated .elementor .tai-rich .tai-card-grid>.e-con{
+      animation:tai-rise linear both;animation-timeline:view();animation-range:entry 0% entry 38%}
+    body.thesis-ai-generated .elementor .tai-rich .tai-card-grid>.e-con:nth-child(2){animation-range:entry 6% entry 44%}
+    body.thesis-ai-generated .elementor .tai-rich .tai-card-grid>.e-con:nth-child(3){animation-range:entry 12% entry 50%}
+    body.thesis-ai-generated .elementor .tai-rich .tai-card-grid>.e-con:nth-child(n+4){animation-range:entry 16% entry 54%}
+    body.thesis-ai-generated .elementor .tai-rich.tai-kind-hero .elementor-widget-image img{
+      animation:tai-drift linear both;animation-timeline:view();animation-range:exit 0% exit 100%}
+  }
+}
+@keyframes tai-rise{from{opacity:0;transform:translateY(28px)}to{opacity:1;transform:none}}
+@keyframes tai-drift{from{transform:none}to{transform:translateY(8%) scale(1.04)}}

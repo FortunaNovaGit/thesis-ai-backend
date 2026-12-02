@@ -27,6 +27,24 @@
     }).then(r=>r.json());
   }
 
+  // v0.16 edits by words: example chips fill the instruction field.
+  $$('[data-edit-example]').forEach(chip=>chip.addEventListener('click',()=>{
+    const box=$('.tai-edit-form textarea'); if(!box||box.disabled) return;
+    box.value=chip.getAttribute('data-edit-example')||''; box.focus();
+  }));
+
+  // v0.17: example prompts and design moods.
+  $$('[data-prompt-example]').forEach(chip=>chip.addEventListener('click',()=>{
+    if(!prompt) return;
+    if(prompt.value.trim() && !window.confirm('Замінити поточний опис прикладом?')) return;
+    prompt.value=chip.getAttribute('data-prompt-example')||''; prompt.focus(); scheduleSave();
+  }));
+  $$('.tai-mood').forEach(chip=>chip.addEventListener('click',()=>{
+    const style=$('#tai-brief-style'); if(!style) return;
+    style.value=chip.getAttribute('data-mood')||'';
+    $$('.tai-mood').forEach(c=>c.classList.toggle('is-on',c===chip)); scheduleSave();
+  }));
+
   function updateCounter(){ if(prompt && count) count.textContent = (prompt.value || '').length + '/6000'; }
   function scheduleSave(){
     updateCounter();

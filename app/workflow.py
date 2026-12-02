@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import uuid
+from .agents.runtime import call_design
 from pathlib import Path
 from typing import Awaitable, Callable
 
@@ -358,7 +359,7 @@ class MultiAgentWorkflow:
         run.capability_resolutions = resolve_capabilities(run.architecture, run.site_snapshot, renderer)
         run.application_spec = architecture_to_application_spec(run.project_brief, run.architecture, run.capability_resolutions)
 
-        run.experience_spec = await self.agents.design(run.project_brief, run.architecture)
+        run.experience_spec = await call_design(self.agents, run.project_brief, run.architecture, user_request)
         run.experience_spec = reconcile_experience(run.project_brief, run.architecture, run.experience_spec)
         # Same bounded heading deduplication as WordPress Pull. Legacy local
         # workflow should not regress when a required product section is added.

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 
 class StrictParams(BaseModel):
@@ -31,10 +31,44 @@ class PageParams(StrictParams):
     content: str = Field(default="", max_length=250_000)
 
 
+class ShopPartParams(StrictParams):
+    title: str = Field(min_length=1, max_length=180)
+    slug: str = Field(pattern=r"^shop-(top|bottom)$")
+    elements: list[dict[str, Any]] = Field(min_length=1, max_length=300)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class EditPageParams(StrictParams):
+    """v0.16 in-place update of an existing AI-owned Elementor page."""
+    title: str = Field(min_length=1, max_length=180)
+    slug: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", min_length=1, max_length=120)
+    elements: list[dict[str, Any]] = Field(min_length=1, max_length=300)
+    settings: dict[str, Any] = Field(default_factory=dict)
+    edit_id: str = Field(pattern=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
 class SeoParams(StrictParams):
     slug: str = Field(pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$", max_length=120)
     seo_title: str = Field(min_length=1, max_length=300)
     meta_description: str = Field(min_length=1, max_length=1000)
+
+
+class ChromeParams(StrictParams):
+    brand: str = Field(min_length=1, max_length=60)
+    tagline: str = Field(default="", max_length=160)
+    cta_label: str = Field(default="", max_length=40)
+    cta_url: str = Field(default="", max_length=200)
+    header_style: Literal["solid", "overlay", "centered", "pill"] = "solid"
+    footer_style: Literal["editorial", "dark", "minimal"] = "editorial"
+
+    @model_validator(mode="after")
+    def _safe_cta(self):
+        from .content_quality import safe_cta_url
+        if self.cta_url and not safe_cta_url(self.cta_url):
+            raise ValueError("chrome CTA must be an internal path or anchor")
+        if bool(self.cta_url) != bool(self.cta_label):
+            raise ValueError("chrome CTA needs both label and URL")
+        return self
 
 
 class DesignParams(StrictParams):
@@ -48,6 +82,7 @@ class DesignParams(StrictParams):
     body_font: str = Field(min_length=1, max_length=90)
     container_width: int = Field(ge=700, le=1800)
     radius: int = Field(ge=0, le=60)
+    chrome: ChromeParams | None = None
 
 
 class IdentityParams(StrictParams):
@@ -88,6 +123,8 @@ SCHEMAS: dict[str, type[BaseModel]] = {
     "thesis-ai-bridge/ensure-approved-theme": ThemeParams,
     "thesis-ai-bridge/elementor-ensure-draft-page": PageParams,
     "thesis-ai-bridge/ensure-draft-page": PageParams,
+    "thesis-ai-bridge/elementor-apply-page-edit": EditPageParams,
+    "thesis-ai-bridge/elementor-ensure-shop-part": ShopPartParams,
     "thesis-ai-bridge/create-draft-page": PageParams,
     "thesis-ai-bridge/set-page-seo": SeoParams,
     "thesis-ai-bridge/apply-site-design": DesignParams,

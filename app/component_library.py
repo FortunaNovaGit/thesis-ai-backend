@@ -6,6 +6,7 @@ import secrets
 import hashlib
 from typing import Any
 
+from .design_safety import readable_on
 from .models import DesignSystem, PageExperienceSpec, SectionContentSpec, PageLayoutSpec, SectionLayoutSpec
 from .generative_design import section_layout
 from .visual_composer import resolve_scene, scene_classes
@@ -354,7 +355,13 @@ def _surface_card(title: str, body: str, ds: DesignSystem, *, width: int = 31, v
     numbered = variant == "process" or presentation in {"list", "timeline"}
     if numbered:
         elements.append(_widget("heading", {
-            "title": f"{index+1:02d}", "header_size": "div", "title_color": ds.accent,
+            "title": f"{index+1:02d}", "header_size": "div",
+            # v0.16: list/timeline rows drop the card fill (CSS), so the numeral
+            # must also read on the section background (measured 2.9:1 before).
+            "title_color": ds.accent if ink else (
+                readable_on(readable_on(readable_on(ds.accent, surface or ds.surface, 3.0), ds.surface, 3.0),
+                            ds.background, 3.0)
+                if presentation in {"list", "timeline"} else readable_on(ds.accent, surface or ds.surface, 3.0)),
             "typography_typography": "custom", "typography_font_family": ds.heading_font,
             "typography_font_size": _px(40), "typography_font_weight": "500",
             "_css_classes": "tai-card-index",
@@ -398,7 +405,7 @@ def _editorial_product_card(title: str, body: str, ds: DesignSystem, index: int,
             "css_classes": "tai-product-art-photo",
         }))
     else:
-        elements.append(_label(f"{index + 1:02d} / колекція", ds.accent, ds, classes="tai-product-index"))
+        elements.append(_label(f"{index + 1:02d} / колекція", readable_on(ds.accent, ds.background), ds, classes="tai-product-index"))
     elements.append(_heading(title, ds.text, ds, level="h3", size=30, classes="tai-product-title"))
     if body:
         elements.append(_text(body, ds.muted, ds, size=16))
@@ -452,7 +459,7 @@ def _intro(section: SectionContentSpec, ds: DesignSystem, *, h1: bool = False, d
     on_color = section.style_variant in {"accent", "dark"}
     out: list[dict[str, Any]] = []
     if section.eyebrow:
-        out.append(_label(section.eyebrow.upper(), title_color if on_color else ds.accent, ds,
+        out.append(_label(section.eyebrow.upper(), title_color if on_color else readable_on(ds.accent, _colors(section, ds)[0]), ds,
                           classes="tai-eyebrow" + (" tai-eyebrow-pill" if h1 else "")))
     if h1:
         out.append(_heading(section.heading, title_color, ds, level="h1", scale=f"h1-{emphasis}",
@@ -613,7 +620,7 @@ def statement(section: SectionContentSpec, ds: DesignSystem, *, emphasis: str = 
     on_color = section.style_variant in {"accent", "dark"}
     inner: list[dict[str, Any]] = []
     if section.eyebrow:
-        inner.append(_label(section.eyebrow.upper(), title_color if on_color else ds.accent, ds, classes="tai-eyebrow"))
+        inner.append(_label(section.eyebrow.upper(), title_color if on_color else readable_on(ds.accent, _colors(section, ds)[0]), ds, classes="tai-eyebrow"))
     inner.append(_heading(section.heading, title_color, ds, level="h2", scale="h2-display",
                           emphasize=emphasis != "calm", classes="tai-display tai-h2 tai-statement-title"))
     if section.body:
@@ -659,7 +666,12 @@ def faq(section: SectionContentSpec, ds: DesignSystem, *, emphasis: str = "balan
     return _section_shell(section, [row], ds)
 
 
-def booking(section: SectionContentSpec, ds: DesignSystem, *, emphasis: str = "balanced") -> dict[str, Any]:
+def booking(section: SectionContentSpec, ds: DesignSystem, *, emphasis: str = "balanced",
+            forms_ready: bool = True) -> dict[str, Any]:
+    if not forms_ready:
+        # v0.18.1: never print a raw/broken [contact-form-7] shortcode when no
+        # form plugin can exist; the section stays an honest call to contact.
+        return simple_content(section, ds, emphasis=emphasis)
     left = _container(_intro(section, ds, emphasis=emphasis), {
         "content_width": "full", "width": _pct(42), "width_mobile": _pct(100),
         "padding": _box(12, 12, 12, 12), "gap": _px(16), "css_classes": "tai-booking-copy",
@@ -898,7 +910,7 @@ def attach_section_media(element: dict[str, Any], section_type: str, item: dict[
     shell["css_classes"] += " tai-has-media"
 
 
-def compile_elementor_page(page: PageExperienceSpec, ds: DesignSystem, media: list[dict[str, Any]] | None = None, *, layout: PageLayoutSpec | None = None, live_catalog: bool = False, product_names: list[str] | None = None) -> list[dict[str, Any]]:
+def compile_elementor_page(page: PageExperienceSpec, ds: DesignSystem, media: list[dict[str, Any]] | None = None, *, layout: PageLayoutSpec | None = None, live_catalog: bool = False, product_names: list[str] | None = None, forms_ready: bool = True, first_is_hero: bool = True) -> list[dict[str, Any]]:
     elements: list[dict[str, Any]] = []
     specs = page.section_specs
     if not specs:
@@ -926,7 +938,7 @@ def compile_elementor_page(page: PageExperienceSpec, ds: DesignSystem, media: li
             section = section.model_copy(update={"heading": label})
         seen_headings.add(" ".join(section.heading.casefold().split()))
         section_type = section.section_type.lower().strip() or "content"
-        if index == 0 and section_type not in {"hero", "products"}:
+        if first_is_hero and index == 0 and section_type not in {"hero", "products"}:
             section_type = "hero"
             section = section.model_copy(update={"section_type": "hero"})
         renderer = COMPONENTS.get(section_type, simple_content)
@@ -951,10 +963,12 @@ def compile_elementor_page(page: PageExperienceSpec, ds: DesignSystem, media: li
                 element = hero(section, ds, selected_image, emphasis=emphasis)
         elif section_type in {"products", "services", "benefits", "trust", "team", "process", "stats"}:
             element = cards(section, ds, selected_image, live_catalog=live_catalog,
-                            product_names=product_names, h1=(index == 0), product_media=media,
+                            product_names=product_names, h1=(index == 0 and first_is_hero), product_media=media,
                             presentation=presentation, emphasis=emphasis)
         elif renderer is simple_content:
             element = simple_content(section, ds, emphasis=emphasis, presentation=presentation)
+        elif renderer is booking:
+            element = booking(section, ds, emphasis=emphasis, forms_ready=forms_ready)
         else:
             element = renderer(section, ds, emphasis=emphasis)
         # Stable in-page anchors (#products, #process...) let a secondary CTA

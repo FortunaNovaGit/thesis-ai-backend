@@ -294,6 +294,14 @@ class ExperienceSpec(BaseModel):
     # Discriminator: older mock/generative artifacts need legacy reconciliation;
     # page-by-page Creative Director artifacts must never receive canned sections.
     generation_contract: Literal["creative_page_v093"] | None = None
+    # v0.16: owner edits by words may pin the header/footer style
+    # (plain enum values; validated again by ChromeParams).
+    chrome_overrides: dict[str, str] = Field(default_factory=dict)
+    # v0.18: id of the taste-library art direction this site develops ('' = legacy).
+    art_direction: str = ""
+    # True once the owner changed colours/fonts by words: the legacy industry
+    # preset must then never overwrite the owner's palette again.
+    design_locked: bool = False
 
 
 class BuildAction(BaseModel):
